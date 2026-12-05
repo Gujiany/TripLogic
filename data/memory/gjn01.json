@@ -1,0 +1,38 @@
+{
+  "user_id": "gjn01",
+  "created_at": "2026-11-04T17:33:02.585341",
+  "updated_at": "2026-11-04T17:48:55.171561",
+  "preferences": [],
+  "chat_history": [
+    {
+      "role": "user",
+      "content": "帮我指定下周末去杭州出差的计划",
+      "timestamp": "2026-11-04T17:33:18.649813",
+      "session_id": "c43f3bb5"
+    },
+    {
+      "role": "assistant",
+      "content": "{\"status\": \"completed\", \"intention\": {\"intents\": [{\"type\": \"information_query\", \"confidence\": 0.5, \"description\": \"默认查询意图\", \"reason\": \"无法解析用户意图，使用默认策略\"}], \"key_entities\": {}}, \"agents_executed\": 1, \"results\": [{\"agent_name\": \"information_query\", \"priority\": 1, \"status\": \"success\", \"data\": {\"query_type\": \"网络搜索\", \"query_success\": false, \"results\": {\"message\": \"未找到相关结果\"}}}]}",
+      "timestamp": "2026-11-04T17:33:21.625343",
+      "session_id": "c43f3bb5"
+    },
+    {
+      "role": "user",
+      "content": "python -m pip install \"openai==1.109.1\"",
+      "timestamp": "2026-11-04T17:48:54.057625",
+      "session_id": "c43f3bb5"
+    },
+    {
+      "role": "assistant",
+      "content": "{\"status\": \"completed\", \"intention\": {\"intents\": [{\"type\": \"information_query\", \"confidence\": 0.5, \"description\": \"默认查询意图\", \"reason\": \"无法解析用户意图，使用默认策略\"}], \"key_entities\": {}}, \"agents_executed\": 1, \"results\": [{\"agent_name\": \"information_query\", \"priority\": 1, \"status\": \"success\", \"data\": {\"query_type\": \"网络搜索\", \"query_success\": false, \"results\": {\"message\": \"未找到相关结果\"}}}]}",
+      "timestamp": "2026-11-04T17:48:55.171555",
+      "session_id": "c43f3bb5"
+    }
+  ],
+  "trip_history": [],
+  "statistics": {
+    "total_trips": 0,
+    "total_messages": 4,
+    "frequent_destinations": {}
+  }
+}

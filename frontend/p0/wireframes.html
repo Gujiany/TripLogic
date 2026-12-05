@@ -1,0 +1,47 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>TripLogic · P0 三屏草图</title>
+<style>
+*{box-sizing:border-box}body{margin:0;background:#eee;color:#222;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif}main{max-width:1160px;margin:32px auto;padding:0 20px}h1{font-size:26px}h2{margin-top:0;font-size:22px}h3{font-size:17px}section{border:2px solid #555;background:white;margin:28px 0;padding:28px}.row{display:flex;gap:20px}.row>*{flex:1;min-width:0}fieldset{border:1px solid #999;margin:18px 0;padding:16px}label{display:inline-block;margin:5px 14px 5px 0}button,select,input,textarea{font:inherit}button{padding:7px 16px;border:1px solid #444;background:#fafafa;margin:6px 8px 6px 0;cursor:pointer}button.primary{background:#333;color:white}input[type=text],textarea{width:100%;padding:10px;border:1px solid #888}textarea{height:110px}.hint{color:#666;font-size:13px}.notice{border-left:4px solid #555;background:#f4f4f4;padding:12px 16px;margin:16px 0}.card{border:1px solid #777;padding:18px}table{width:100%;border-collapse:collapse}th,td{text-align:left;vertical-align:top;padding:9px;border-bottom:1px solid #ccc}summary{cursor:pointer;font-weight:600;padding:12px 0}.unknown{border:1px dashed #888;padding:10px}a{color:#222}output{display:block;padding:8px}.actions{border-top:1px solid #aaa;margin-top:20px;padding-top:15px}.tag{border:1px solid #888;padding:1px 7px;font-size:12px}.screen-title{display:flex;justify-content:space-between;align-items:center}.screen-title span{font-size:13px;color:#777}@media(max-width:760px){.row{display:block}.card{margin-bottom:14px}section{padding:18px}table{font-size:13px}}
+</style>
+<main>
+<h1>TripLogic / P0 字段与交互草图</h1>
+<p>三张线框稿 · 字段与状态评审用 · 全部示例为合成数据，不支持真实查询或预订。</p>
+<nav><a href="#preferences">01 首次偏好</a>　/　<a href="#task">02 任务输入</a>　/　<a href="#comparison">03 比较与详情</a></nav>
+<section id="preferences">
+<div class="screen-title"><h2>01 / 让以后的建议更适合你</h2><span>可以跳过 · 不收集家庭详细地址</span></div>
+<p>所有选项默认未选择。跳过表示未知，“无偏好”表示你明确不限。本次行程随时可以例外。</p>
+<fieldset><legend>交通偏好</legend><label><input type="radio" name="transport"> 高铁优先</label><label><input type="radio" name="transport"> 飞机优先</label><label><input type="radio" name="transport"> 无偏好</label></fieldset>
+<fieldset><legend>出发时段</legend><label><input type="radio" name="time"> 尽量避免早出发</label><label><input type="radio" name="time"> 白天优先</label><label><input type="radio" name="time"> 无偏好</label></fieldset>
+<fieldset><legend>方案取舍</legend><label><input type="radio" name="priority"> 费用优先</label><label><input type="radio" name="priority"> 门到门耗时优先</label><label><input type="radio" name="priority"> 工作通勤短优先</label><label><input type="radio" name="priority"> 无偏好</label></fieldset>
+<label for="brand">酒店品牌（可选）</label><input id="brand" type="text" placeholder="例如：汉庭；留空表示未知">
+<div class="actions"><button class="primary" onclick="note('pref-status','草图：保存已选择的长期偏好，未选择字段仍为未知。');location.hash='task'">保存并继续</button><button onclick="note('pref-status','草图：跳过偏好，全部保留未知。');location.hash='task'">跳过</button><output id="pref-status" aria-live="polite"></output></div>
+<p class="hint">交互定义：偏好归属长期记录；没有明确选择时不保存推断值。后续入口支持查看、修改、删除。</p>
+</section>
+<section id="task">
+<div class="screen-title"><h2>02 / 用自己的话说明这次出差</h2><span>先表达 → 补充 → 确认</span></div>
+<label for="request">本次需求</label><textarea id="request">12月10日从上海人民广场去杭州开会，当天5点后出发，23点前回人民广场，预算1000元。这次想坐高铁。</textarea>
+<button onclick="note('task-status','草图：保存原话与已知字段，暂停等待工作地址及起止时间。')">整理需求（草图演示）</button>
+<div class="row"><div>
+<h3>已识别，待你确认</h3><table><tr><th>字段</th><th>当前值</th></tr><tr><td>出发 / 返回</td><td>上海人民广场地铁站</td></tr><tr><td>允许出发 / 最晚返回</td><td>2026-12-10 05:00 / 23:00</td></tr><tr><td>预算</td><td>¥1,000　<label><input type="checkbox"> 明确为硬上限</label></td></tr><tr><td>政策</td><td><select aria-label="政策"><option>未知，请补充</option><option>明确无适用政策</option><option>提供政策文件或标准</option></select></td></tr><tr><td>本次偏好</td><td>高铁优先（不覆盖长期偏好）</td></tr></table>
+</div><div><h3>需要补充后继续</h3><div class="unknown"><label for="address">杭州的工作地址</label><input id="address" type="text" placeholder="具体地址或可定位的办公地点"><label for="worktime">工作起止时间</label><input id="worktime" type="text" placeholder="例如：12月10日10点至17点"><p class="hint">也可以在对话中补充：“地点是……，10点开会、17点结束。”先前内容会保留。</p></div>
+<div class="notice">暂停等待补充信息<br>尚未生成交通与酒店候选。地址歧义或预算口径不清时继续追问。</div></div></div>
+<details><summary>默认缓冲（可修改，需确认）</summary><p>工作前 30 分钟；高铁进站 45 分钟；国内航班提前 120 分钟。门到门含市内通勤及出站耗时。具体站点规则另行核验。</p></details>
+<div class="actions"><button class="primary" onclick="note('task-status','草图：仍有必要字段待补充；原任务已保留，不能开始真实查询。')">确认字段后查询</button><output id="task-status" aria-live="polite"></output></div>
+</section>
+<section id="comparison">
+<div class="screen-title"><h2>03 / 比较方案，查看完整行程</h2><span>合成快照 · 未确认</span></div>
+<div class="notice">示例中工作地址及时间已补齐：杭州测试会议中心，12月10日 10:00–17:00。以下为线框演示，所有金额与班次均为合成数据。</div>
+<div class="row"><article class="card"><span class="tag">A · 费用较低</span><h3>高铁往返 / 当天返回</h3><p>估算总预算 <strong>¥300</strong></p><p>去程 ¥100 + 返程 ¥100<br>市内交通估算 ¥100<br>住宿 ¥0（当天往返）</p><p>门到门及会前等候合计 9小时15分<br>工作地接驳单程 30 分钟<br>硬约束：合成快照内通过</p><p>取舍：更省钱；需要 05:00 出发。</p><button onclick="note('compare-status','草图：选中 A，展开详情；最终确认前仍须核验真实候选。')">选择 A 查看详情</button></article>
+<article class="card"><span class="tag">B · 对照方案</span><h3>高铁往返 / 相同时间窗口</h3><p>估算总预算 <strong>¥380</strong></p><p>去程 ¥140 + 返程 ¥140<br>市内交通估算 ¥100<br>住宿 ¥0（当天往返）</p><p>门到门及会前等候合计 9小时15分<br>工作地接驳单程 30 分钟<br>与 A 无实质优势</p><p>取舍：固定评测排序对照；产品可隐藏被支配方案，不为凑数推荐。</p></article>
+<article class="card"><span class="tag">待核实 · 单列</span><h3>机票仅有参考价格</h3><p>已知小计 <strong>¥700</strong></p><p>往返参考价 ¥600<br>市内估算 ¥100<br>税费未知；完整总价未知</p><p>库存与含税可售报价未验证<br>不能判定满足硬预算<br>不能标“有票可订”</p><p>不能按未知费用为零参与最低价排序。</p></article></div>
+<details open><summary>A / 去返程与费用详情</summary><table><tr><th>时间 / 段</th><th>内容与检查</th></tr><tr><td>12月10日 05:00–07:00</td><td>人民广场→合成上海出发站；市内30分钟 + 进站45分钟，剩余为等候。</td></tr><tr><td>07:00–08:30</td><td>合成高铁 A 去程 / 二等座；具体真实班次与站点未验证。</td></tr><tr><td>08:30–10:00</td><td>出站15分钟 + 通勤30分钟，09:15到工作点，保留工作前30分钟缓冲。</td></tr><tr><td>10:00–17:00</td><td>固定工作时间；不安排游览。</td></tr><tr><td>17:00–19:00</td><td>工作点→合成杭州出发站；通勤30分钟 + 进站45分钟 + 等候。</td></tr><tr><td>19:00–21:15</td><td>返程19:00–20:30；出站15分钟 + 返回人民广场30分钟。早于23:00。</td></tr><tr><td>住宿</td><td>无需住宿。跨日案例必须展示酒店地址、逐晚价、入住/离店日期与工作地通勤。</td></tr><tr><td>预算口径</td><td>交通¥200（测试含税）；市内估算¥100；已知小计与估算总预算¥300；未知项目无。真实报价仍未验证。</td></tr><tr><td>来源与查询时间</td><td>fixture-v1 / synthetic / 2026-12-05 12:00 +08:00；无报价有效期，禁止当作真实供应商来源。</td></tr></table></details>
+<details><summary>跨日任务 / 酒店详情字段示例（独立的 P0-02）</summary><p>北京国贸出发，上海测试办公室12月10–11日工作，允许9日提前到达。这是独立任务，不修改上面的杭州方案。</p><table><tr><th>字段</th><th>合成快照</th></tr><tr><td>酒店 / 地址 / 产品</td><td>测试酒店 hotel-fixture / 合成上海工作点附近 / 房型与产品ID待真实接口提供</td></tr><tr><td>入住 / 离店 / 晚数</td><td>2026-12-09 / 2026-12-11 / 2晚；最晚到店与取消条件未验证</td></tr><tr><td>逐晚价 / 总价</td><td>12月9日 ¥320，12月10日 ¥350；房费合计 ¥670（测试含税），每晚低于¥400政策上限</td></tr><tr><td>工作通勤</td><td>单程估算20分钟，需在每天工作前预留30分钟</td></tr><tr><td>分项预算</td><td>去程¥600 + 返程¥600 + 酒店¥670 + 市内估算¥100 = 估算¥1,970；测试硬预算¥3,000</td></tr><tr><td>来源与预订</td><td>synthetic / 2026-12-05 12:00 +08:00；不可用于真实预订</td></tr></table></details>
+<details><summary>修改 / 确认 / 预订入口</summary><p>替换交通或酒店、修改时间后创建方案新版本，重新校验，原确认失效。</p><button onclick="note('compare-status','草图：提出局部修改，保留其他已确认字段，重算相关候选及预算。')">修改交通 / 酒店</button><button onclick="note('compare-status','草图：仅记录评审选择；演示候选不能确认成真实可预订方案。')">确认方案（演示）</button><p>真实候选确认后提供预订入口；具体候选链接须验证日期与产品。普通主页明确提示需重新搜索；已跳转与用户自报已预订分开记录。</p><button disabled>演示数据无真实预订入口</button></details>
+<details><summary>无解与数据不可用分支</summary><p>固定全集内无解：说明冲突，请用户选择“提前一晚”“更换交通方式”“申请超标”；未经选择不改变约束，待批准不算获批。</p><button onclick="note('compare-status','草图：用户提出提前一晚，修改日期窗口后需重新查询与检查，未自动生成合规方案。')">选择提前一晚</button><p>接口超时、无库存、报价过期、尚未到查询窗口分别显示。数据不足进入待核实，可重试或更换来源，不能断言现实中完全无解。</p></details>
+<output id="compare-status" aria-live="polite"></output>
+</section>
+<p class="hint">实现边界：本文件只是 P0 可点击线框。没有后端、持久化、真实报价或预订；P1/P3 再实现这些能力。</p>
+</main><script>function note(id,text){document.getElementById(id).textContent=text}</script>
+</html>

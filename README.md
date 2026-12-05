@@ -1,5 +1,7 @@
 # Aligo 智能旅行助手
 
+> 2026-12-05：新版 P0 的范围、契约、固定评测及数据源验证见 [evals/p0/README.md](evals/p0/README.md)，三个前端草图见 [frontend/p0/wireframes.html](frontend/p0/wireframes.html)。当前三类真实报价查询及候选预订深链尚未验证通过；下文主要描述旧版，历史“成功率”不等于新版业务正确率。新版实施顺序见 [TODO.md](TODO.md)。
+
 基于**豆包大模型**和**AgentScope框架**的多智能体旅行规划系统，采用Plan-and-Execute架构，实现智能意图识别、两层记忆系统、RAG知识库、联网搜索和优先级并行调度。
 
 ## ✨ 核心亮点

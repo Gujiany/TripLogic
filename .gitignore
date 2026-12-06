@@ -1,46 +1,31 @@
-# Python
-__pycache__/
-*.py[cod]
-*$py.class
-*.so
-.Python
-env/
-venv/
-ENV/
+# dependencies
+node_modules/
+
+# next.js
+.next/
+out/
+
+# production
 build/
-develop-eggs/
 dist/
-downloads/
-eggs/
-.eggs/
-lib/
-lib64/
-parts/
-sdist/
-var/
-wheels/
-*.egg-info/
-.installed.cfg
-*.egg
 
-# IDEs
-.vscode/
-.idea/
-*.swp
-*.swo
-*~
+# editor
+.vscode/*
+!.vscode/extensions.json
 
-# AgentScope
-.agentscope/
-
-# Data
-data/rag_knowledge/
-data/preferences/*.json
-!data/preferences/.gitkeep
-
-# Logs
-*.log
-
-# OS
+# misc
 .DS_Store
-Thumbs.db
+*.log
+.env*
+
+backend/.venv
+backend/__pycache__
+__pycache__/
+**/__pycache__/
+
+# old files
+.claude
+agents
+tests
+tmp
+utils

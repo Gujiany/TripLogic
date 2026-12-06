@@ -1,0 +1,68 @@
+{
+  "version": "fixture-v1",
+  "data_kind": "synthetic",
+  "source": "wireframe-manual",
+  "queried_at": "2026-12-05T12:00:00+08:00",
+  "valid_until": null,
+  "defaults": {
+    "origin": "上海人民广场地铁站", "return_to": "上海人民广场地铁站",
+    "destination": "杭州", "work_address": "杭州测试会议中心",
+    "earliest_departure": "2026-12-10T05:00:00+08:00", "latest_return": "2026-12-10T23:00:00+08:00",
+    "work_slots": [{"start": "2026-12-10T10:00:00+08:00", "end": "2026-12-10T17:00:00+08:00"}],
+    "budget_cents": 100000, "budget_hard": true,
+    "policy": {"status": "none", "hotel_cap_cents": null, "version": null, "source": null},
+    "preferences": {"transport": "rail", "ranking": "cost"}, "trip_overrides": {},
+    "buffers": {"work": 30, "rail_entry": 45, "air_entry": 120, "rail_exit": 15, "air_exit": 30},
+    "hotel_cap_cents": null, "locked_ids": []
+  },
+  "snapshots": {
+    "day": {
+      "complete": true,
+      "routes": {
+        "origin_station": {"minutes": 30, "cost_cents": 2500, "uses": 2, "cost_kind": "estimated"},
+        "station_work": {"minutes": 30, "cost_cents": 2500, "uses": 2, "cost_kind": "estimated"}
+      },
+      "transport": [
+        {"id":"rail-a-out","direction":"outbound","mode":"rail","from":"合成上海出发站","to":"合成杭州到达站","depart":"2026-12-10T07:00:00+08:00","arrive":"2026-12-10T08:30:00+08:00","class":"二等座","price_cents":10000,"unknown_costs":[]},
+        {"id":"rail-a-back","direction":"return","mode":"rail","from":"合成杭州到达站","to":"合成上海出发站","depart":"2026-12-10T19:00:00+08:00","arrive":"2026-12-10T20:30:00+08:00","class":"二等座","price_cents":10000,"unknown_costs":[]},
+        {"id":"rail-b-out","direction":"outbound","mode":"rail","from":"合成上海出发站","to":"合成杭州到达站","depart":"2026-12-10T07:00:00+08:00","arrive":"2026-12-10T08:30:00+08:00","class":"二等座","price_cents":14000,"unknown_costs":[]},
+        {"id":"rail-b-back","direction":"return","mode":"rail","from":"合成杭州到达站","to":"合成上海出发站","depart":"2026-12-10T19:00:00+08:00","arrive":"2026-12-10T20:30:00+08:00","class":"二等座","price_cents":14000,"unknown_costs":[]},
+        {"id":"air-out","direction":"outbound","mode":"air","from":"合成上海出发站","to":"合成杭州到达站","depart":"2026-12-10T07:40:00+08:00","arrive":"2026-12-10T08:00:00+08:00","class":"经济舱参考价","price_cents":30000,"unknown_costs":["tax","oilfee"]},
+        {"id":"air-back","direction":"return","mode":"air","from":"合成杭州到达站","to":"合成上海出发站","depart":"2026-12-10T20:00:00+08:00","arrive":"2026-12-10T20:30:00+08:00","class":"经济舱参考价","price_cents":30000,"unknown_costs":["tax","oilfee"]}
+      ],
+      "hotels": []
+    },
+    "overnight": {
+      "complete": true,
+      "routes": {
+        "origin_station": {"minutes":30,"cost_cents":2000,"uses":2,"cost_kind":"estimated"},
+        "station_work": {"minutes":30,"cost_cents":1500,"uses":1,"cost_kind":"estimated"},
+        "station_hotel": {"minutes":20,"cost_cents":1500,"uses":1,"cost_kind":"estimated"},
+        "hotel_work": {"minutes":20,"cost_cents":1000,"uses":3,"cost_kind":"estimated"}
+      },
+      "transport": [
+        {"id":"night-rail-out","direction":"outbound","mode":"rail","from":"合成北京站","to":"合成上海站","depart":"2026-12-09T10:00:00+08:00","arrive":"2026-12-09T16:00:00+08:00","class":"二等座","price_cents":60000,"unknown_costs":[]},
+        {"id":"night-rail-back","direction":"return","mode":"rail","from":"合成上海站","to":"合成北京站","depart":"2026-12-11T19:00:00+08:00","arrive":"2026-12-11T23:00:00+08:00","class":"二等座","price_cents":60000,"unknown_costs":[]},
+        {"id":"night-air-out","direction":"outbound","mode":"air","from":"合成北京站","to":"合成上海站","depart":"2026-12-09T10:00:00+08:00","arrive":"2026-12-09T12:00:00+08:00","class":"经济舱测试含税价","price_cents":55000,"unknown_costs":[]},
+        {"id":"night-air-back","direction":"return","mode":"air","from":"合成上海站","to":"合成北京站","depart":"2026-12-11T20:00:00+08:00","arrive":"2026-12-11T22:00:00+08:00","class":"经济舱测试含税价","price_cents":55000,"unknown_costs":[]}
+      ],
+      "hotels": [
+        {"id":"hotel-fixture","address":"合成上海工作点附近","room":"测试标准间","checkin":"2026-12-09","checkout":"2026-12-11","nightly_cents":{"2026-12-09":32000,"2026-12-10":35000},"unknown_costs":[]},
+        {"id":"hotel-expensive","address":"合成上海工作点附近","room":"测试升级房","checkin":"2026-12-09","checkout":"2026-12-11","nightly_cents":{"2026-12-09":50000,"2026-12-10":52000},"unknown_costs":[]}
+      ]
+    }
+  },
+  "cases": [
+    {"id":"P0-01","snapshot":"day","request":{},"expected":{"status":"feasible","best":"rail-a-out|rail-a-back|-","total_cents":30000,"door_minutes":555,"feasible_count":4}},
+    {"id":"P0-02","snapshot":"overnight","request":{"origin":"北京国贸","return_to":"北京国贸","destination":"上海","work_address":"上海测试办公室","earliest_departure":"2026-12-09T06:00:00+08:00","latest_return":"2026-12-12T01:00:00+08:00","work_slots":[{"start":"2026-12-10T10:00:00+08:00","end":"2026-12-10T17:00:00+08:00"},{"start":"2026-12-11T10:00:00+08:00","end":"2026-12-11T17:00:00+08:00"}],"budget_cents":300000,"policy":{"status":"provided","hotel_cap_cents":40000,"version":"test-policy-v1","source":"synthetic-policy"}},"expected":{"status":"feasible","best":"night-rail-out|night-rail-back|hotel-fixture","total_cents":197000,"feasible_count":4}},
+    {"id":"P0-03","snapshot":"day","request":{"work_address":null,"work_slots":null},"expected":{"status":"needs_input","missing":["work_address","work_slots"]}},
+    {"id":"P0-04","snapshot":"overnight","base":"P0-02","request":{"trip_overrides":{"transport":"air"}},"expected":{"status":"feasible","best":"night-air-out|night-air-back|hotel-fixture","total_cents":187000}},
+    {"id":"P0-05","snapshot":"overnight","base":"P0-02","previous":{"transport_ids":["night-rail-out","night-rail-back"],"hotel_id":"hotel-expensive","version":1,"confirmed":true},"request":{"hotel_cap_cents":45000,"locked_ids":["night-rail-out","night-rail-back"]},"expected":{"status":"feasible","best":"night-rail-out|night-rail-back|hotel-fixture","total_cents":197000,"version":2,"confirmed":false}},
+    {"id":"P0-06","snapshot":"day","transport_ids":["air-out","air-back"],"request":{},"expected":{"status":"data_unavailable","known_subtotal_cents":70000,"unknown_total":true}},
+    {"id":"P0-07","snapshot":"day","request":{"budget_cents":29999},"expected":{"status":"infeasible","conflict":"budget","preserve":true},"transport_ids":["rail-a-out","rail-a-back","rail-b-out","rail-b-back"]},
+    {"id":"P0-08","snapshot":"day","complete":false,"transport_ids":[],"request":{},"expected":{"status":"data_unavailable"}},
+    {"id":"P0-09","snapshot":"overnight","base":"P0-02","previous":{"transport_ids":["night-rail-out","night-rail-back"],"hotel_id":"hotel-expensive","version":1,"confirmed":true},"request":{"hotel_cap_cents":45000,"locked_ids":["night-rail-out","night-rail-back","hotel-expensive"]},"expected":{"status":"infeasible","conflict":"hotel_cap","preserve":true,"version":1,"confirmed":true}},
+    {"id":"P0-10","snapshot":"overnight","base":"P0-02","hotel_ids":["hotel-expensive"],"request":{},"expected":{"status":"awaiting_approval","conflict":"policy"}},
+    {"id":"P0-11","snapshot":"day","request":{"policy":{"status":"unknown","hotel_cap_cents":null,"version":null,"source":null}},"expected":{"status":"data_unavailable","conflict":"policy_unknown"}}
+  ]
+}

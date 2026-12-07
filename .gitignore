@@ -27,5 +27,6 @@ __pycache__/
 .claude
 agents
 tests
+!backend/tests/
 tmp
 utils

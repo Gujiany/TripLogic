@@ -1,530 +1,147 @@
-# Aligo 智能旅行助手
+# TripLogic 个人差旅 Agent
 
-> 2026-12-06：新版 P0 已完成，契约、11 个固定用例和供应商核查记录见 [evals/p0/README.md](evals/p0/README.md)，运行 `python -B evals/p0/verify.py` 复现验收，草图见 [frontend/p0/wireframes.html](frontend/p0/wireframes.html)。飞常准负责高铁／机票，高德负责定位／接驳，酒店售价等使用固定数据。交通认证查询与候选预订深链尚未验证；下文主要描述旧版，历史“成功率”不等于新版业务正确率。新版实施顺序见 [TODO.md](TODO.md)。
+国内单人差旅规划项目，首期支持单一目的城市、一个工作地点及明确的工作起止时间，覆盖需求补齐、交通与酒店候选比较、预算校验、局部修改和确认跳转。下单、支付、退改签、多城市及团队出差不在首期范围内。
 
-基于**豆包大模型**和**AgentScope框架**的多智能体旅行规划系统，采用Plan-and-Execute架构，实现智能意图识别、两层记忆系统、RAG知识库、联网搜索和优先级并行调度。
+## 当前状态
 
-## ✨ 核心亮点
+**P0 已于 2026-12-06 完成，并由用户确认验收。P1 已启动，当前完成应用入口与接口边界，工作流和持久化尚未接入。**
 
-### 🎯 智能意图识别
-- 基于LLM语义理解的多意图识别（准确率90%+，对比关键词匹配提升25%）
-- 支持6大类意图：行程规划、记忆查询、偏好管理、知识问答、信息查询、事项收集
-- 自然语言理解，无需关键词匹配
+| 项目 | 状态与证据 |
+| --- | --- |
+| 验收契约 | 已明确字段、费用口径、到会／进站缓冲、偏好覆盖、锁定及版本规则 |
+| 固定评测 | fixture-v1，11/11 场景及边界探针通过；当天往返 ¥300、跨日高铁与酒店 ¥1,970 均已复现 |
+| 飞常准真实查询 | 用户执行火车查询并提供输出，isError=false，返回车次、站点、时间、座席价格及余票字段 |
+| 高德真实查询 | 用户执行地理编码并提供输出，isError=false，返回行政区与坐标 |
+| 酒店 | 使用固定产品、地址和逐晚价格；合成样本明确标记，不承诺真实库存或预订 |
+| 后续验收 | 机票报价、市内路线及费用、实际计费／额度、余票编码、有效期和预订深链留到 P2 |
 
-### 🧠 两层记忆架构
-- **短期记忆**：Redis缓存 + 滑动窗口（10轮对话，TTL 1小时，支持分布式会话共享）
-- **长期记忆**：PostgreSQL持久化 + LLM异步总结
-- 智能识别偏好追加/覆盖动作（"我还喜欢如家" vs "我搬家到上海了"）
-- 缓存命中率85%，减少数据库查询压力
+真实接口的通过结论来自用户执行及对返回片段的复核；本轮文档更新未重新调用接口。完整契约、数据规范与证据见 [P0 验收记录](backend/evals/p0/README.md)，阶段任务与验收表见 [TODO.md](TODO.md)，三屏交互草图见 [frontend/wireframes.html](frontend/wireframes.html)。
 
-### 📚 RAG知识库
-- Milvus向量数据库 + BGE-m3 Embedding模型（本地部署）
-- 智能分块（Chunking）+ 滑动窗口切分 + 余弦相似度检索
-- 知识溯源：返回文档来源，准确率95%
+## 数据源与规划规则
 
-### ⚡ 优先级并行调度
-- Plan-and-Execute架构：IntentionAgent → OrchestrationAgent → 子Agent
-- 同优先级Agent并行执行（asyncio.gather）
-- 系统响应时间从30秒优化到15秒（-50%）
+- **跨城交通**：[飞常准 Tripmatch MCP](https://ai.variflight.com/zh/docs/tripmatch)，负责高铁与机票。当前真实验证通过的是火车查询。
+- **地点与市内接驳**：[高德 MCP](https://lbs.amap.com/api/mcp-server/summary)，负责地点定位与路线查询。当前真实验证通过的是地理编码。
+- **酒店**：采用固定数据，逐晚计费，保留来源标记；生产固定酒店数据后续与评测场景分开维护。
 
-### 🏗️ 插件化架构
-- **Skill Plugins**：所有子Agent重构为独立插件（`.claude/skills/`）
-- **LazyAgentRegistry**：动态发现机制，自动扫描注册
-- **懒加载**：未使用的Skill不加载，启动速度3秒
-- **Progressive Disclosure**：渐进式暴露，意图识别阶段仅加载元数据
+规划时先检查时间、缓冲、硬预算、政策和锁定项，再按软偏好排序。未知费用保留为未知，不能当作零；未知总价不能判定满足硬预算。修改通过整体验证后生成新版本，失败保留原方案。合成数据及实时查询均不代表已经预订。
 
-### 🛡️ 稳定性保障
-- **熔断器**：连续失败后自动熔断，保护服务
-- **指数退避重试**：自动重试失败请求（最大3次）
-- **健康检查**：实时监控LLM服务可用性
+## 目录与环境
 
----
+前后端分别管理依赖；Python 虚拟环境及供应商 Key 放在后端。
 
-## 系统架构
-
-```
-用户输入
-   ↓
-┌──────────────────────────────────────────────────────────┐
-│  IntentionAgent (意图识别智能体)                          │
-│  - 语义理解用户意图（不使用关键词匹配）                    │
-│  - 识别关键实体                                           │
-│  - 生成调度计划                                           │
-│  - 确定智能体优先级                                       │
-│  - 动态加载 Skills Metadata (Progressive Disclosure)     │
-└──────────────────────────────────────────────────────────┘
-   ↓
-┌──────────────────────────────────────────────────────────┐
-│  OrchestrationAgent (协调器智能体)                       │
-│  - 按优先级调度子智能体                                   │
-│  - 同优先级并行执行                                       │
-│  - 管理智能体间消息传递                                   │
-│  - 集成两层记忆系统                                       │
-│  - 动态实例化 Skills (Plugin Architecture)               │
-└──────────────────────────────────────────────────────────┘
-   ↓
-┌─────────────────────── 优先级 1 (并行执行) ──────────────┐
-│                                                           │
-│  ┌─────────────────────┐  ┌──────────────────────────┐  │
-│  │ MemoryQuery Skill   │  │ EventCollection Skill    │  │
-│  │ 记忆查询智能体       │  │ 事项收集智能体            │  │
-│  │ - 查询旅行记录      │  │ - 出发地/目的地           │  │
-│  │ - 查询用户偏好      │  │ - 出行时间/返程地         │  │
-│  │ - 查询历史对话      │  │ - 出行目的                │  │
-│  └─────────────────────┘  └──────────────────────────┘  │
-│                                                           │
-│  ┌─────────────────────┐  ┌──────────────────────────┐  │
-│  │ Preference Skill    │  │ InformationQuery Skill   │  │
-│  │ 偏好管理智能体       │  │ 信息查询智能体            │  │
-│  │ - 酒店/航空偏好     │  │ - 网络搜索 (DuckDuckGo)  │  │
-│  │ - 座位/房型偏好     │  │ - 实时信息查询           │  │
-│  │ - 机型/餐饮偏好     │  │ - LLM摘要生成            │  │
-│  │ - 支持追加/覆盖     │  │                          │  │
-│  └─────────────────────┘  └──────────────────────────┘  │
-│                                                           │
-│  ┌─────────────────────────────────────────────────────┐ │
-│  │ RAGKnowledgeAgent Skill (知识库查询智能体)          │ │
-│  │ - 差旅政策文档查询 (Milvus Lite + RAG)             │ │
-│  │ - 企业内部知识检索                                  │ │
-│  │ - 自动文档切分 (Chunking) + 向量检索                │ │
-│  └─────────────────────────────────────────────────────┘ │
-│                                                           │
-└───────────────────────────────────────────────────────────┘
-   ↓
-┌─────────────────────── 优先级 2 (依赖优先级1) ───────────┐
-│                                                           │
-│  ┌─────────────────────────────────────────────────────┐ │
-│  │ ItineraryPlanningAgent Skill (行程规划智能体)       │ │
-│  │ - 整合所有前序智能体信息                            │ │
-│  │ - 生成完整行程计划                                  │ │
-│  │ - 包含：景点、交通、酒店、餐饮                      │ │
-│  └─────────────────────────────────────────────────────┘ │
-│                                                           │
-└───────────────────────────────────────────────────────────┘
-   ↓
-┌──────────────────────────────────────────────────────────┐
-│  结果聚合与记忆更新                                       │
-│  - 聚合所有智能体结果                                     │
-│  - 更新长期记忆（偏好、行程历史、聊天记录）                │
-│  - 生成人性化回复                                         │
-└──────────────────────────────────────────────────────────┘
-   ↓
-最终结果
-   ↓
-用户看到结果
+```text
+TripLogic/
+├── backend/
+│   ├── .venv/                  # 本地 Python 环境，不提交
+│   ├── .env                    # 本地凭据，不提交
+│   ├── requirements.txt        # 当前后端环境依赖
+│   ├── test_transport_apis.py  # 手动真实接口测试，需 Key
+│   └── evals/p0/
+│       ├── README.md           # 契约、数据规范及接口验收记录
+│       ├── fixtures.json       # 固定合成候选、场景与预期断言
+│       └── verify.py           # 离线参考判定与断言
+├── frontend/
+│   └── wireframes.html         # P0 HTML 草图
+├── README.md
+└── TODO.md
 ```
 
-### 连接与可用性
+目录中仍有旧版 CLI、AgentScope 代码与根目录依赖文件。新版优先使用 `backend/` 中的环境和依赖；旧版退役安排在 P4，旧版说明及历史指标可查 Git 历史。React 前端、LangGraph 工作流及持久化尚待后续实现；FastAPI 入口见下文。
 
-为保证 LLM 服务不稳定时的可用性，在调用链外增加了以下机制（不改变原有业务逻辑）：
+在项目根目录用 PowerShell 创建或安装后端环境：
 
-| 机制 | 说明 |
-|------|------|
-| **熔断器** | 连续失败若干次后暂停调用 LLM，直接提示「服务暂时不可用」；一段时间后自动半开试探恢复。 |
-| **重试与退避** | 对意图识别、编排两次 LLM 调用做有限次重试，仅对超时、429、5xx 等可重试错误生效，采用指数退避。 |
-| **健康检查** | 会话内输入 `health` 可查看熔断状态并探测 LLM 是否可达；命令行执行 `python cli.py health` 可单独做一次探测（退出码 0/1，便于监控）。 |
+```powershell
+# 仅在 backend/.venv 尚未创建时执行
+python -m venv backend/.venv
 
-配置见 `config.py` 中的 `RESILIENCE_CONFIG`（重试次数、熔断阈值、恢复时间等）。
-
----
-
-## 📊 关键指标
-
-| 指标 | 优化前 | 优化后 | 提升幅度 |
-|------|--------|--------|----------|
-| 意图识别准确率 | 65% | 90%+ | +25% |
-| 知识库问答准确率 | - | 95% | 新增功能 |
-| 用户偏好记忆准确率 | - | 95% | 新增功能 |
-| 系统响应时间 | 30秒 | 15秒 | -50% |
-| 用户偏好缓存命中率 | - | 85% | 新增功能 |
-| 系统启动速度 | 未优化 | 3秒 | 懒加载优化 |
-
-**优化路径**：
-1. **V1.0**: 关键词匹配意图识别（准确率65%） + 串行调度（响应时间30秒）
-2. **V2.0**: 两层记忆系统 + RAG知识库 + 联网搜索
-3. **V3.0**: LLM语义理解意图识别（准确率90%+） + 优先级并行调度（响应时间15秒）
-4. **V4.0**: Skill Plugins插件化架构 + LazyAgentRegistry + Redis缓存层
-
----
-
-## 核心功能
-
-### 1. 意图识别（基于LLM语义理解）
-
-系统支持**6大类意图**自动识别（准确率90%+）：
-
-- ✅ **itinerary_planning**: 规划未来行程
-  - 示例："我想3月11日从北京去杭州出差一周"
-- ✅ **memory_query**: 查询历史记忆
-  - 示例："我去过哪里？"、"我之前说过什么偏好？"
-- ✅ **preference**: 管理用户偏好（支持追加/覆盖）
-  - 示例："我喜欢住汉庭酒店"、"我还喜欢如家"、"我搬家到上海了"
-- ✅ **rag_knowledge**: 查询企业差旅知识库
-  - 示例："差旅标准是什么？"、"报销政策是什么？"
-- ✅ **information_query**: 联网查询实时信息
-  - 示例："杭州明天天气怎么样？"、"北京明天限行吗？"
-- ✅ **event_collection**: 收集行程要素
-  - 自动提取：出发地、目的地、出发时间、返程时间、出行目的
-
-**意图识别示例**：
-```
-用户: "我过去都去哪旅游过？"
-→ IntentionAgent 识别为 memory_query
-→ 调度 MemoryQueryAgent
-→ 从 trip_history 查询并回答
-
-用户: "我还喜欢7天酒店"
-→ IntentionAgent 识别为 preference
-→ 调度 PreferenceAgent
-→ LLM 识别「还」字，判断为 append 模式
-→ 追加到 hotel_brands 列表
+.\backend\.venv\Scripts\python.exe -m pip install -r backend/requirements.txt
 ```
 
-### 2. 两层记忆系统
+虚拟环境在最终路径下创建；目录移动后重新创建，不复制旧环境中的 pip.exe。
 
-**短期记忆（会话级）**
-- 基于**Redis缓存**的滑动窗口机制
-- 保存最近10轮对话（TTL 1小时）
-- 支持分布式部署时的会话共享
-- 用于上下文理解和快速访问
+## 运行 P0 验收
 
-**长期记忆（持久化）**
-- 💾 **PostgreSQL持久化存储**：用户偏好、历史行程、完整聊天历史
-- 🎯 **用户偏好管理**：支持动态添加任意偏好类型，智能识别追加/覆盖动作
-- 📅 **历史行程记录**：出发地、目的地、时间、目的，支持跨会话查询
-- 📊 **统计信息**：常去目的地、总行程数
-- 🤖 **LLM异步总结**：自动总结历史会话和行程记录
-- ⚡ **Redis缓存层**：用户偏好热数据、LLM总结结果（缓存命中率85%）
+在项目根目录执行：
 
-**测试记忆系统**：
-```bash
-python tests/test_memory_system.py
+```powershell
+.\backend\.venv\Scripts\python.exe -B backend/evals/p0/verify.py
 ```
 
-测试覆盖：
-- ✅ 短期记忆：添加、查询、统计
-- ✅ 长期记忆-偏好：动态添加、跨会话访问
-- ✅ 长期记忆-行程：保存、查询、高频目的地统计
-- ✅ 长期记忆-聊天历史：持久化对话记录
-- ✅ LLM总结：异步生成历史摘要（包含行程记录）
-- ✅ 跨会话持久化：新会话访问旧数据
+验证器只依赖 Python 标准库，也可运行 `python -B backend/evals/p0/verify.py`；不需要 API Key、网络、模型或数据库。
 
-### 3. RAG 知识库
+覆盖正常规划、缺字段、当次偏好覆盖、局部重排、锁定冲突、数据缺失、预算无解及政策待批。额外检查时间相等与一分钟越界、预算一分越界、缺逐晚价及非法工作区间。该验证器是固定样本参考实现，生产规划逻辑在后续阶段开发。
 
-基于 **Milvus** 和 **BGE-m3 Embedding模型**的企业差旅知识检索系统。
+## 手动测试真实接口
 
-**技术方案**：
-- **向量数据库**: Milvus（本地存储）
-- **Embedding模型**: BGE-small-zh-v1.5（中文向量化，本地部署 `data/models/bge-small-zh-v1.5`）
-- **文档处理**: 智能分块（Chunking）+ 滑动窗口切分
-- **检索算法**: 余弦相似度检索（Top-K=3）
-- **可追溯性**: 返回文档来源，支持知识溯源
-- **准确率**: 95%（知识库问答准确率）
+在本地 `backend/.env` 配置：
 
-**初始化知识库**：
-```bash
-python .claude/skills/ask-question/script/init_knowledge_base.py
+```dotenv
+VARIFLIGHT_API_KEY=填入飞常准Key
+AMAP_MAPS_API_KEY=填入高德Web服务Key
 ```
 
-**知识库内容**（8类文档）：
-- 差旅标准和规定
-- 报销政策
-- 预订指南
-- 常见问题FAQ
-- 紧急情况处理
-- 平台使用指南
-- 城市差旅指南
-- 环保倡议
+`.env` 已由 `.gitignore` 忽略。Key 仅留在后端，不写入前端和验收记录。
 
+在项目根目录运行：
 
-### 4. 信息查询（联网搜索）
-
-基于 **DuckDuckGo (DDGS)** 的免费网络搜索功能：
-- 🌐 实时网络搜索（天气、景点、实时新闻）
-- 📝 LLM自动摘要（提取关键信息）
-- 🔗 来源追踪（返回搜索来源）
-- 🚀 异步查询（提升响应速度）
-
-### 5. 优先级并行调度
-
-基于 **asyncio.gather** 的智能并行调度机制：
-- 📋 **多意图识别**：支持6大类意图（规划行程、查询记忆、管理偏好、知识问答、信息查询、实时检索）
-- ⚡ **优先级+并行混合模式**：同优先级Agent并行执行，不同优先级串行依赖
-- 🎯 **动态调度**：根据意图识别结果动态分配优先级
-- 📈 **性能提升**：系统响应时间从30秒优化到15秒（-50%）
-
----
-
-## 快速开始
-
-### 1. 安装依赖
-
-```bash
-# 使用 requirements.txt 安装所有依赖
-pip install -r requirements.txt
-
-# 或者手动安装核心依赖
-pip install "setuptools>=69.0.0,<82"  # milvus_lite 依赖
-pip install agentscope==1.0.16        # 多智能体框架
-pip install "pymilvus[milvus_lite]==2.6.9"  # 向量数据库
-pip install sentence-transformers==5.2.3    # Embedding模型
-pip install rich==13.9.4                    # CLI界面
-pip install ddgs==9.10.0                    # 网络搜索
+```powershell
+.\backend\.venv\Scripts\python.exe backend/test_transport_apis.py
 ```
 
-### 2. 配置模型
+该测试会发起真实请求，按账号实际规则消耗额度。除检查 isError 外，还需检查业务内容；当前两个接口的数据位于 `content[].text`，`structuredContent=null` 不表示失败。火车余票中的 `ticketLeft=99` 含义待核实，暂不解释为精确剩余张数。
 
-编辑 `config.py`，填入你的豆包大模型API密钥：
+## P1 应用入口与接口（2026-12-07）
 
-```python
-LLM_CONFIG = {
-    "api_key": "your-api-key-here",  # 替换为你的API密钥
-    "model_name": "doubao-seed-1-6-flash-250828",
-    "base_url": "https://ark.cn-beijing.volces.com/api/v3",
-    "temperature": 0.7,
-    "max_tokens": 8192,
-}
+从仓库根目录启动，当前只供本地开发：
+
+```powershell
+.\backend\.venv\Scripts\python.exe -m uvicorn backend.app.main:app --host 127.0.0.1 --port 8000
 ```
 
-**配置说明**：
-- `api_key`: 豆包大模型API密钥（必填）
-- `model_name`: 模型名称（推荐使用 flash 系列）
-- `temperature`: 控制生成的随机性（0-1，0.7为推荐值）
-- `max_tokens`: 最大输出token数（8192）
+打开 `/docs` 查看字段契约，`/openapi.json` 获取接口定义。业务接口需要 `X-User-ID` 请求头；这是本地用户上下文，不是身份认证，不能据此公开部署。
 
-### 3. 初始化知识库
+| 文件 | 职责与核心入口 |
+| --- | --- |
+| `backend/app/__init__.py` | 空包声明 |
+| `backend/app/main.py` | `create_app()`、`lifespan()`；注册路由和错误响应，管理服务资源 |
+| `backend/app/settings.py` | `Settings`、`get_settings()`；配置与启用条件校验 |
+| `backend/app/schemas.py` | 请求、命令、候选、方案、版本和 SSE 事件的 Pydantic 契约 |
+| `backend/app/api.py` | 行程创建／读取、命令 SSE、偏好读写；`TripService` 为后续业务接入协议 |
 
-```bash
-python .claude/skills/ask-question/script/init_knowledge_base.py
+`GET /health/live` 返回进程存活；未接入业务服务时 `GET /health/ready` 和业务接口返回 503，不创建临时内存行程。后续通过 `create_app(service_factory=...)` 提供异步上下文管理器，在生命周期内建立数据库和工作流服务并释放资源，初始化失败阻止启动。本轮不证明规划、持久化或重启恢复已经完成。
+
+业务路由为 `POST /trips`、`GET /trips/{trip_id}`、`POST /trips/{trip_id}/commands` 和 `GET/PATCH/DELETE /preferences?scope=global`。命令类型包含 `message`、`accept_input`、`generate`、`modify`、`confirm`、`resume`。客户端提供 `command_id`；修改和确认必须指定 `expected_version_id`，确认还须提供 `plan_id`。幂等、归属和版本冲突由后续服务在 `prepare_command()` 中校验。
+
+命令接口通过 POST SSE 返回 `ProgressEvent` JSON（客户端用 fetch 读取）。预检失败返回 HTTP 错误；响应开始后失败返回 `error` 事件。断连取消继续传播并关闭业务生成器；此行为不表示数据库操作回滚。未提供事件回放，恢复时先读取行程，再提交 resume 命令。
+
+配置固定读取 `backend/.env`，环境变量优先，前缀为 `TRIPLOGIC_`。`DATABASE_URL`、`MODEL_API_KEY`、`LANGSMITH_API_KEY` 在模型中使用 SecretStr；不要打印或提交配置对象的原始值。模型和追踪默认关闭，启用时分别要求完整模型配置（`MODEL_BASE_URL`、`MODEL_NAME`、`MODEL_API_KEY`）和追踪配置（`LANGSMITH_PROJECT`、`LANGSMITH_API_KEY`）。本轮仅定义配置，不创建模型或追踪客户端。
+
+金额拒绝布尔、浮点和数字字符串；时间必须带 `+08:00`。部分需求可以保留 null；`confirmed_fields` 区分预算未询问与明确不限。需求／偏好补丁用 `model_dump(exclude_unset=True)` 合并：未提交字段不变，显式 null 清除。确认字段必须由后续工作流根据用户操作维护，不能相信模型自行声明确认。
+
+验证命令：
+
+```powershell
+.\backend\.venv\Scripts\python.exe -B -m unittest discover -s backend/tests -v
+.\backend\.venv\Scripts\python.exe -B backend/evals/p0/verify.py
+.\backend\.venv\Scripts\python.exe -m pip check
 ```
 
-### 4. 启动系统
+本轮结果：16 个入口／契约测试通过，P0 11/11 场景及边界检查通过，依赖一致性检查通过。HTTP 测试使用服务替身，不代表真实数据库或 LangGraph 验收。现有 Starlette TestClient 对 httpx 发出弃用提示，当前测试通过，未为此扩展测试依赖。
 
-```bash
-python cli.py
-```
+实现参考：[FastAPI lifespan](https://fastapi.tiangolo.com/advanced/events/)、[Pydantic Settings](https://docs.pydantic.dev/latest/concepts/pydantic_settings/)、[Pydantic validators](https://docs.pydantic.dev/latest/concepts/validators/)、[sse-starlette](https://github.com/sysid/sse-starlette)。
 
----
+## 后续架构与存储
 
-## 子智能体详解 (Skills)
+以下是已确定、待 P1 起实施的架构：FastAPI + LangGraph，LangSmith 用于追踪与评测；模型抽取需求和解释取舍，代码枚举有限候选并校验约束。
 
-所有子智能体已重构为 **Skill Plugins**，位于 `.claude/skills/` 目录下，支持动态发现与加载。
+| 数据 | 读取依据 | 计划存储 |
+| --- | --- | --- |
+| 长期用户偏好 | user_id + 适用范围 | PostgreSQL user_preferences |
+| 短期会话状态 | thread_id | LangGraph AsyncPostgresSaver |
+| 已保存行程与版本 | trip_id + 版本 | PostgreSQL trips / trip_versions |
+| 可重新获取的候选 | 查询参数 | 首期按需查询；重复查询成本明显后再加 Redis TTL 缓存 |
 
-### 1. MemoryQueryAgent (记忆查询智能体) 
-
-- **职责**: 查询用户的历史记忆
-- **查询内容**:
-  - 旅行历史（trip_history）
-  - 用户偏好（preferences）
-  - 历史对话摘要（chat_history）
-- **特点**:
-  - 直接查询本地记忆，无需联网
-  - 使用 LLM 生成自然语言回答
-  - 支持复杂的记忆推理
-- **示例**: "我过去去过哪些地方？"、"我上次去北京是什么时候？"
-
-### 2. EventCollectionAgent (事项收集智能体)
-
-- **职责**: 收集行程规划的核心信息
-- **收集内容**: 出发地、目的地、出发时间、返程时间、出行目的
-- **特点**: 主动推断缺失信息
-
-### 3. PreferenceAgent (偏好管理智能体)
-
-- **职责**: 识别和管理用户所有偏好
-- **管理偏好**:
-  - 酒店品牌、航空公司、座位偏好、房型偏好
-  - 机型偏好、餐饮偏好、交通偏好、预算等级
-  - 支持任意自定义偏好类型
-- **智能模式**:
-  - **追加模式**：识别「还」、「也」等关键词，追加到现有偏好
-  - **覆盖模式**：识别「搬家到」、「改成」等关键词，替换旧偏好
-  - **示例**: "我还喜欢汉庭" → 追加；"我搬家到上海" → 覆盖
-- **特点**:
-  - 感知当前已有偏好，避免重复
-  - 所有偏好作为长期偏好持久化保存
-  - 从对话中提取隐含偏好
-
-### 4. InformationQueryAgent (信息查询智能体)
-
-- **职责**: 实时信息检索（联网）
-- **查询能力**: DuckDuckGo 搜索 + LLM 摘要
-- **查询场景**: 天气、景点、实时新闻、通用问答
-
-### 5. ItineraryPlanningAgent (行程规划智能体)
-
-- **职责**: 生成完整行程计划
-- **规划内容**: 每日时间表、住宿建议、餐饮建议、交通路线、注意事项
-- **特点**: 即使信息不完整也给出合理建议
-
-### 6. RAGKnowledgeAgent (知识库查询智能体)
-
-- **职责**: 查询企业商旅知识库
-- **技术栈**: Milvus Lite + BGE 中文向量模型
-- **特点**: 提供文档溯源，返回参考来源
-
----
-
-## CLI 使用指南
-
-### 启动
-
-```bash
-python cli.py
-```
-
-**启动速度**: 约 3 秒（采用LazyAgentRegistry懒加载技术）
-
-### 内置命令
-
-| 命令 | 说明 |
-|------|------|
-| `help` | 显示帮助信息 |
-| `status` | 查看当前状态和记忆 |
-| `health` | 检查 LLM 服务是否可用并显示熔断器状态 |
-| `clear` | 清空当前任务（保留长期记忆） |
-| `history` | 查看历史行程 |
-| `preferences` | 查看用户偏好 |
-| `exit` | 退出程序 |
-
-单独做健康检查（不进入交互）：`python cli.py health`，返回 `OK` / `FAIL: ...`，退出码 0/1。
-
----
-
-## 测试
-
-### 集成测试 (QA)
-完整跑通所有意图和子智能体的端到端测试：
-```bash
-python tests/test_cli_qa.py
-```
-
-### 单元测试
-针对各个核心模块的测试：
-
-```bash
-python tests/test_memory_system.py  # 记忆系统
-python tests/test_intention_agent.py # 意图识别
-python tests/test_orchestration.py  # 协调系统
-```
-
----
-
-## 项目结构
-
-```
-shanglv/
-├── agents/                          # 核心编排层
-│   ├── intention_agent.py           # 意图识别（语义理解）
-│   ├── orchestration_agent.py       # 协调器（并行调度）
-│   └── lazy_agent_registry.py       # 智能体插件注册器（懒加载）
-├── .claude/skills/                  # Skill Plugins (子智能体)
-│   ├── ask-question/                # 知识库问答 Skill
-│   │   ├── script/                  # 代码 (agent.py, init_script)
-│   │   ├── data/                    # 数据 (documents, milvus db)
-│   │   └── SKILL.md                 # 技能定义
-│   ├── event-collection/            # 事项收集 Skill
-│   ├── plan-trip/                   # 行程规划 Skill
-│   ├── preference/                  # 偏好管理 Skill
-│   ├── query-info/                  # 信息查询 Skill
-│   └── memory-query/                # 记忆查询 Skill
-├── context/                         # 记忆系统
-│   ├── memory_manager.py            # 记忆管理器
-│   ├── short_term_memory.py         # 短期记忆
-│   └── long_term_memory.py          # 长期记忆（支持动态偏好）
-├── data/
-│   ├── memory/                      # 长期记忆JSON存储（user_id.json）
-│   └── models/                      # 本地模型文件
-│       └── bge-small-zh-v1.5/       # BGE中文Embedding模型
-├── tests/                           # 测试脚本
-│   ├── test_cli_qa.py               # 端到端集成测试
-│   ├── test_memory_system.py        # 记忆系统测试
-│   ├── test_intention_agent.py      # 意图识别测试
-│   └── test_orchestration.py        # 协调系统测试
-├── utils/                           # 工具与连接可用性
-│   ├── circuit_breaker.py           # 熔断器
-│   ├── llm_resilience.py            # 重试退避、健康检查
-│   ├── json_parser.py               # JSON 解析
-│   └── skill_loader.py              # Skill 加载器
-├── cli.py                           # CLI 主程序
-├── config.py                        # 配置文件
-├── config_agentscope.py             # AgentScope 初始化与模型配置
-└── README.md                        # 本文件
-```
-
----
-
-## 技术栈总览
-
-### 核心框架
-- 📦 **AgentScope 1.0.16** - 多智能体框架
-- 🤖 **豆包大模型 (doubao-seed-1-6-flash-250828)** - 大语言模型
-
-### 数据存储
-- 🗄️ **PostgreSQL** - 长期记忆持久化（用户偏好、历史行程、聊天记录）
-- ⚡ **Redis** - 短期记忆缓存（会话状态、用户偏好热数据、LLM总结结果）
-- 🔍 **Milvus** - 向量数据库（本地存储，RAG知识库）
-
-### 向量化与检索
-- 🧠 **BGE-small-zh-v1.5** - 中文Embedding模型（本地部署）
-- 📚 **Sentence-Transformers 5.2.3** - 向量化工具库
-- 🎯 **余弦相似度检索** - Top-K检索算法
-
-### 联网与搜索
-- 🌐 **DuckDuckGo (DDGS 9.10.0)** - 免费网络搜索引擎
-- 📝 **LLM自动摘要** - 搜索结果智能提取
-
-### 架构设计
-- 🏗️ **Skill Plugins插件化架构** - 独立开发、测试、部署
-- 🔄 **LazyAgentRegistry动态发现** - 自动扫描注册Agent插件
-- ⚡ **懒加载机制** - 未使用的Skill不加载（启动速度3秒）
-- 🔀 **Progressive Disclosure渐进式暴露** - 意图识别阶段仅加载元数据，执行阶段按需加载
-- 🎯 **优先级+并行混合调度** - asyncio.gather并发执行
-
-### 稳定性保障
-- 🔁 **指数退避重试** - 自动重试失败请求（最大3次）
-- 🩺 **熔断器机制** - 连续失败后暂停调用
-- 💊 **健康检查** - 实时监控LLM服务可用性
-
-### 用户界面
-- 🖥️ **Rich 13.9.4** - 精美的CLI终端界面
-
----
-
-## ⚠️ 注意事项
-
-### 模型配置
-- 必须配置豆包大模型API密钥（在 `config.py` 中）
-- 推荐使用 flash 系列模型（响应速度快）
-- BGE Embedding模型需下载到 `data/models/bge-small-zh-v1.5/`
-
-### 数据存储
-- 当前版本使用**JSON文件存储**长期记忆（`data/memory/{user_id}.json`）
-- 项目描述中提到的PostgreSQL和Redis是**架构设计方案**（面向生产环境）
-- 如需切换到PostgreSQL/Redis，需修改 `context/long_term_memory.py` 和 `context/short_term_memory.py`
-
-### 知识库初始化
-- 首次运行前必须初始化RAG知识库
-- 知识库文档位于 `.claude/skills/ask-question/data/documents/`
-- Milvus数据库文件生成在 `.claude/skills/ask-question/data/milvus_travel_kb.db`
-
-### 性能优化
-- 懒加载机制：系统启动时仅扫描Skill元数据，首次调用时才加载
-- 并行调度：同优先级Agent并发执行，提升响应速度
-- 缓存策略：热数据缓存，减少重复计算和LLM调用
-
----
-
-## 🚀 未来规划
-
-- [ ] 完整实现PostgreSQL持久化存储
-- [ ] 完整实现Redis缓存层
-- [ ] 支持更多LLM模型（OpenAI、Claude等）
-- [ ] Web界面（FastAPI + React）
-- [ ] 更多Skill插件（酒店预订、机票查询等）
-- [ ] 监控和日志系统
-
----
+当前 `fixtures.json` 属于 P0 评测资产，包含测试输入、候选和预期结果，不承担上述运行时持久化。P1 用固定候选跑通创建、补齐、生成、修改、确认、SSE 进度与重启恢复；P2 再接入和验收真实交通候选。完整实施顺序以 [TODO.md](TODO.md) 为准。
 
 ## 许可证
 

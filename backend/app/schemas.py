@@ -1,0 +1,355 @@
+"""P1 对外契约。金额是整数分；未知费用为 None，不能用 0 补齐。
+
+P0 是业务规则依据；这里校验数据形状与局部不变量，门到门规划留给 planner。
+参考：https://docs.pydantic.dev/latest/concepts/validators/
+"""
+from datetime import date, datetime, timedelta
+from enum import Enum
+from typing import Annotated, Any, Literal
+
+from pydantic import (AfterValidator, AwareDatetime, BaseModel, ConfigDict,
+                      Field, StrictBool, model_validator)
+
+
+Identifier = Annotated[str, Field(min_length=1, max_length=200, pattern=r"^\S+$")]
+
+
+def _nonblank(value: str) -> str:
+    if not value.strip():
+        raise ValueError("文本不能仅包含空白")
+    return value
+
+
+Text = Annotated[str, Field(min_length=1), AfterValidator(_nonblank)]
+
+
+Cents = Annotated[int, Field(strict=True, ge=0)]
+Minutes = Annotated[int, Field(strict=True, ge=0)]
+
+
+def _beijing(value: datetime) -> datetime:
+    if value.utcoffset() != timedelta(hours=8):
+        raise ValueError("时间必须带北京时间 +08:00 时区")
+    return value
+
+
+BeijingTime = Annotated[AwareDatetime, AfterValidator(_beijing)]
+
+
+class Contract(BaseModel):
+    # 拒绝拼错的字段；默认工厂防止不同请求共享列表或字典。
+    model_config = ConfigDict(extra="forbid", populate_by_name=True)
+
+
+class Preferences(Contract):
+    transport: Literal["rail", "air", "any"] | None = None
+    ranking: Literal["cost", "time", "commute", "any"] | None = None
+    hotel_brands: list[Text] = Field(default_factory=list)
+    airline_brands: list[Text] = Field(default_factory=list)
+
+
+class Policy(Contract):
+    status: Literal["unknown", "none", "provided"] = "unknown"
+    hotel_cap_cents: Cents | None = None
+    version: Text | None = None
+    source: Text | None = None
+
+    @model_validator(mode="after")
+    def check_provenance(self):
+        if self.status == "provided" and not (self.version and self.source):
+            raise ValueError("已提供的政策必须保留版本与出处")
+        if self.status != "provided" and any(
+            value is not None for value in (self.hotel_cap_cents, self.version, self.source)
+        ):
+            raise ValueError("政策内容必须与 provided 状态一同提交")
+        return self
+
+
+class Buffers(Contract):
+    # 默认值是规划建议；存在默认值不表示用户已经确认。
+    work: Minutes = 30
+    rail_entry: Minutes = 45
+    air_entry: Minutes = 120
+    rail_exit: Minutes = 15
+    air_exit: Minutes = 30
+
+
+class WorkSlot(Contract):
+    start: BeijingTime
+    end: BeijingTime
+
+    @model_validator(mode="after")
+    def check_interval(self):
+        if self.start >= self.end or self.start.date() != self.end.date():
+            raise ValueError("工作时段须在同一天内递增；跨日工作请按日列出")
+        return self
+
+
+class TripRequest(Contract):
+    """允许部分需求进入补齐流程。PATCH 必须用 exclude_unset=True 合并。
+
+    null=未知；budget_cents 为 null 且该字段已确认=明确不限预算。
+    confirmed_fields 由工作流在用户确认之后维护，不由模型自行填充。
+    """
+    origin: Text | None = None
+    return_to: Text | None = None
+    destination: Text | None = None
+    work_address: Text | None = None
+    earliest_departure: BeijingTime | None = None
+    latest_return: BeijingTime | None = None
+    work_slots: list[WorkSlot] | None = None
+    budget_cents: Cents | None = None
+    budget_hard: StrictBool | None = None
+    policy: Policy = Field(default_factory=Policy)
+    preferences: Preferences = Field(default_factory=Preferences)
+    trip_overrides: Preferences = Field(default_factory=Preferences)
+    buffers: Buffers = Field(default_factory=Buffers)
+    hotel_cap_cents: Cents | None = None
+    locked_ids: list[Identifier] = Field(default_factory=list)
+    confirmed_fields: set[str] = Field(default_factory=set)
+
+    @model_validator(mode="after")
+    def check_intervals_and_confirmation(self):
+        if self.earliest_departure and self.latest_return:
+            if self.earliest_departure >= self.latest_return:
+                raise ValueError("出发下限必须早于返回上限")
+        slots = self.work_slots or []
+        for left, right in zip(slots, slots[1:]):
+            if left.end > right.start:
+                raise ValueError("工作时段必须按时间排序且不能重叠")
+        allowed = set(type(self).model_fields) - {"confirmed_fields"}
+        if not self.confirmed_fields <= allowed:
+            raise ValueError("confirmed_fields 含未知字段")
+        if len(self.locked_ids) != len(set(self.locked_ids)):
+            raise ValueError("锁定 ID 不能重复")
+        return self
+
+    def missing_fields(self) -> list[str]:
+        required = ("origin", "return_to", "destination", "work_address",
+                    "earliest_departure", "latest_return", "work_slots")
+        missing = [name for name in required if not getattr(self, name)]
+        # 不把未询问预算等同于明确不限，也不把建议缓冲当作已确认。
+        for name in ("budget_cents", "budget_hard", "buffers"):
+            if name not in self.confirmed_fields or (name == "budget_hard" and self.budget_hard is None):
+                missing.append(name)
+        return missing
+
+
+class TransportCandidate(Contract):
+    id: Identifier
+    direction: Literal["outbound", "return"]
+    mode: Literal["rail", "air"]
+    from_location: Text = Field(alias="from")
+    to: Text
+    depart: BeijingTime
+    arrive: BeijingTime
+    seat_class: Text = Field(alias="class")
+    price_cents: Cents | None
+    unknown_costs: list[Text] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_times(self):
+        if self.depart >= self.arrive:
+            raise ValueError("候选到达时间必须晚于出发时间")
+        return self
+
+
+class HotelCandidate(Contract):
+    id: Identifier
+    address: Text
+    room: Text
+    checkin: date
+    checkout: date
+    nightly_cents: dict[date, Cents | None]
+    unknown_costs: list[Text] = Field(default_factory=list)
+
+    @model_validator(mode="after")
+    def check_dates(self):
+        if self.checkin >= self.checkout:
+            raise ValueError("入住必须早于离店")
+        # 缺逐晚价格允许进入系统，后续须归为 data_unavailable，不能补零。
+        if any(not self.checkin <= night < self.checkout for night in self.nightly_cents):
+            raise ValueError("逐晚价格日期不在入住区间内")
+        return self
+
+
+class RouteCandidate(Contract):
+    minutes: Minutes
+    cost_cents: Cents | None
+    uses: Annotated[int, Field(strict=True, ge=1)]
+    cost_kind: Literal["estimated", "quoted", "fixed"]
+
+
+class CandidateSnapshot(Contract):
+    snapshot_id: Identifier
+    data_kind: Literal["synthetic", "fixed", "live"]
+    source: Text
+    queried_at: BeijingTime
+    valid_until: BeijingTime | None = None
+    complete: StrictBool
+    transport: list[TransportCandidate] = Field(default_factory=list)
+    hotels: list[HotelCandidate] = Field(default_factory=list)
+    routes: dict[str, RouteCandidate] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def check_snapshot(self):
+        ids = [item.id for item in [*self.transport, *self.hotels]]
+        if len(ids) != len(set(ids)):
+            raise ValueError("快照内候选 ID 必须唯一")
+        if self.valid_until is not None and self.valid_until < self.queried_at:
+            raise ValueError("有效期不能早于查询时间")
+        return self
+
+
+class Plan(Contract):
+    id: Identifier
+    transport_ids: list[Identifier] = Field(min_length=2, max_length=2)
+    hotel_id: Identifier | None = None
+    known_subtotal_cents: Cents
+    total_cents: Cents | None
+    unknown_costs: list[Text] = Field(default_factory=list)
+    arrival_home: BeijingTime
+    door_minutes: Minutes
+    commute_minutes: Minutes
+
+    @model_validator(mode="after")
+    def check_costs(self):
+        if self.unknown_costs and self.total_cents is not None:
+            raise ValueError("存在未知费用时完整总价必须为 null")
+        if self.total_cents is not None and self.total_cents != self.known_subtotal_cents:
+            raise ValueError("完整总价必须等于已知小计")
+        if self.total_cents is None and not self.unknown_costs:
+            raise ValueError("未知总价必须说明缺失费用")
+        return self
+
+
+class PlanStatus(str, Enum):
+    NEEDS_INPUT = "needs_input"
+    INVALID_INPUT = "invalid_input"
+    FEASIBLE = "feasible"
+    AWAITING_APPROVAL = "awaiting_approval"
+    INFEASIBLE = "infeasible"
+    DATA_UNAVAILABLE = "data_unavailable"
+
+
+class PlanResult(Contract):
+    status: PlanStatus
+    plans: list[Plan] = Field(default_factory=list)
+    uncertain: list[Plan] = Field(default_factory=list)
+    approval: list[Plan] = Field(default_factory=list)
+    missing: list[Text] = Field(default_factory=list)
+    conflicts: list[Text] = Field(default_factory=list)
+    explanation: str | None = None
+
+    @model_validator(mode="after")
+    def check_feasible(self):
+        if self.status == PlanStatus.FEASIBLE:
+            if not self.plans or any(p.total_cents is None for p in self.plans):
+                raise ValueError("可行结果必须包含费用完整的方案")
+        elif self.plans:
+            raise ValueError("非可行结果不能包含可行方案")
+        return self
+
+
+class TripVersion(Contract):
+    user_id: Identifier
+    thread_id: Identifier
+    trip_id: Identifier
+    run_id: Identifier
+    version_id: Identifier
+    version: Annotated[int, Field(strict=True, ge=1)]
+    created_at: BeijingTime
+    request: TripRequest
+    snapshot: CandidateSnapshot
+    result: PlanResult
+    selected_plan_id: Identifier
+    confirmed: StrictBool = False
+
+    @model_validator(mode="after")
+    def check_selection(self):
+        if self.result.status != PlanStatus.FEASIBLE:
+            raise ValueError("只有可行方案才能提交为行程版本")
+        if self.selected_plan_id not in {plan.id for plan in self.result.plans}:
+            raise ValueError("选中的方案不属于此版本")
+        return self
+
+
+class CommandType(str, Enum):
+    MESSAGE = "message"
+    ACCEPT_INPUT = "accept_input"
+    GENERATE = "generate"
+    MODIFY = "modify"
+    CONFIRM = "confirm"
+    RESUME = "resume"
+
+
+class TripCommand(Contract):
+    # command_id 是客户端重试幂等键；run_id 由服务为执行分配，两者不混用。
+    command_id: Identifier
+    type: CommandType
+    message: Text | None = None
+    request_patch: TripRequest | None = None
+    expected_version_id: Identifier | None = None
+    plan_id: Identifier | None = None
+
+    @model_validator(mode="after")
+    def check_command(self):
+        kind = self.type
+        if kind == CommandType.MESSAGE and self.message is None:
+            raise ValueError("message 命令需要 message")
+        if kind == CommandType.ACCEPT_INPUT and self.request_patch is None:
+            raise ValueError("accept_input 命令需要已核对的 request_patch")
+        if kind == CommandType.MODIFY and not (self.message or self.request_patch):
+            raise ValueError("modify 命令需要 message 或 request_patch")
+        if kind in (CommandType.MODIFY, CommandType.CONFIRM) and not self.expected_version_id:
+            raise ValueError("修改或确认必须指定 expected_version_id")
+        if kind == CommandType.CONFIRM and self.plan_id is None:
+            raise ValueError("confirm 命令需要 plan_id")
+        if kind not in (CommandType.MESSAGE, CommandType.MODIFY) and self.message is not None:
+            raise ValueError("此命令不接受 message")
+        if kind not in (CommandType.ACCEPT_INPUT, CommandType.MODIFY) and self.request_patch is not None:
+            raise ValueError("此命令不接受 request_patch")
+        if kind != CommandType.CONFIRM and self.plan_id is not None:
+            raise ValueError("只有 confirm 命令接受 plan_id")
+        return self
+
+
+class CreateTrip(Contract):
+    request: TripRequest = Field(default_factory=TripRequest)
+
+
+class TripView(Contract):
+    user_id: Identifier
+    thread_id: Identifier
+    trip_id: Identifier
+    status: Literal["created", "running", "needs_input", "needs_review", "ready", "failed"]
+    request: TripRequest
+    current_version: TripVersion | None = None
+    missing: list[Text] = Field(default_factory=list)
+
+
+class PreferenceView(Contract):
+    user_id: Identifier
+    scope: Text
+    preferences: Preferences
+
+
+class ErrorDetail(Contract):
+    code: Text
+    message: Text
+    # details 只允许主动选取的公开字段，不放原始异常、请求内容或凭据。
+    details: dict[str, Any] = Field(default_factory=dict)
+
+
+class ErrorResponse(Contract):
+    error: ErrorDetail
+
+
+class ProgressEvent(Contract):
+    run_id: Identifier
+    trip_id: Identifier
+    node: Identifier
+    event_type: Literal["progress", "needs_input", "needs_review", "result", "error", "done"]
+    status: Text
+    version_id: Identifier | None = None
+    payload: dict[str, Any] = Field(default_factory=dict)

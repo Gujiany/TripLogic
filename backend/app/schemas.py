@@ -8,7 +8,7 @@ from enum import Enum
 from typing import Annotated, Any, Literal
 
 from pydantic import (AfterValidator, AwareDatetime, BaseModel, ConfigDict,
-                      Field, StrictBool, model_validator)
+                      Field, StrictBool, field_serializer, model_validator)
 
 
 Identifier = Annotated[str, Field(min_length=1, max_length=200, pattern=r"^\S+$")]
@@ -107,6 +107,12 @@ class TripRequest(Contract):
     hotel_cap_cents: Cents | None = None
     locked_ids: list[Identifier] = Field(default_factory=list)
     confirmed_fields: set[str] = Field(default_factory=set)
+
+    @field_serializer("trip_overrides")
+    def serialize_overrides(self, value: Preferences):
+        # 检查点往返必须保留“未提交”和“显式 null”的差别；若序列化默认
+        # None/[]，恢复时它们会变成显式覆盖，意外抹掉全部长期偏好。
+        return value.model_dump(exclude_unset=True)
 
     @model_validator(mode="after")
     def check_intervals_and_confirmation(self):
@@ -291,6 +297,12 @@ class TripCommand(Contract):
     request_patch: TripRequest | None = None
     expected_version_id: Identifier | None = None
     plan_id: Identifier | None = None
+
+    @field_serializer("request_patch")
+    def serialize_request_patch(self, value: TripRequest | None):
+        # 命令进入检查点/interrupt 前必须保留补丁的字段存在性；完整 dump
+        # 会把默认 null 变成显式清除，导致恢复时抹掉已补齐的地点和时间。
+        return value.model_dump(mode="json", exclude_unset=True) if value is not None else None
 
     @model_validator(mode="after")
     def check_command(self):

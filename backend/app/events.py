@@ -1,0 +1,205 @@
+"""现有 API 与工作流的直接适配。没有后台任务队列；断连取消图执行。
+
+命令收据与 checkpoint 共同决定重放/恢复。事务不跨越模型调用，session
+advisory lock 仅限制同一 thread 的图写入；节点仍用短事务保存版本。
+"""
+import asyncio
+import hashlib
+import json
+from contextlib import asynccontextmanager
+from uuid import uuid4
+
+import httpx
+import anyio
+from langsmith import tracing_context
+
+from .api import CommandExecution, ServiceError
+from .db import close_pool, create_checkpointer, open_pool
+from .interpreter import Interpreter
+from .nodes import WorkflowContext
+from .repository import Repository
+from .schemas import CommandType, PreferenceView, ProgressEvent, TripRequest
+from .tracing import build_trace_metadata, configure_tracing
+from .workflow import build_graph, resume_trip, start_trip
+
+
+def to_sse_event(event: ProgressEvent) -> dict:
+    return {"event": event.event_type, "data": event.model_dump_json()}
+
+
+def _digest(command):
+    data = command.model_dump(mode="json")
+    if data.get("request_patch") and data["request_patch"].get("confirmed_fields"):
+        data["request_patch"]["confirmed_fields"].sort()
+    return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+class EventService:
+    def __init__(self, repository, graph, context, tracing):
+        self.repository, self.graph, self.context, self.tracing = repository, graph, context, tracing
+
+    async def create_trip(self, user_id, body):
+        return await self.repository.create_trip(user_id, body)
+
+    async def get_trip(self, user_id, trip_id):
+        view = await self.repository.load_trip(user_id, trip_id)
+        checkpoint = await self.graph.aget_state({"configurable": {"thread_id": view.thread_id}})
+        if checkpoint.values:
+            # 当前版本以业务表为准；待补内容以 checkpoint 为准，不覆盖旧版本确认。
+            for task in checkpoint.tasks:
+                if task.interrupts:
+                    pending = task.interrupts[0].value
+                    view.status = pending["status"]
+                    view.request = TripRequest.model_validate(pending["request"])
+                    view.missing = pending["missing"]
+                    return view
+            if checkpoint.next:
+                view.status = "failed" if any(task.error for task in checkpoint.tasks) else "running"
+            elif checkpoint.values.get("status") == "failed":
+                view.status = "failed"
+        return view
+
+    async def get_preferences(self, user_id, scope):
+        return PreferenceView(user_id=user_id, scope=scope,
+                              preferences=await self.repository.load_preferences(user_id, scope))
+
+    async def update_preferences(self, user_id, scope, patch):
+        return PreferenceView(user_id=user_id, scope=scope,
+                              preferences=await self.repository.save_preferences(user_id, scope, patch))
+
+    async def delete_preferences(self, user_id, scope):
+        await self.repository.delete_preferences(user_id, scope)
+
+    async def prepare_command(self, user_id, trip_id, command):
+        # 归属及字段预检在 HTTP 响应头之前；锁内再次检查，防止并发改变版本。
+        view = await self.repository.load_trip(user_id, trip_id)
+        receipt = await self.repository.find_command(user_id, trip_id, command.command_id)
+        if receipt and receipt["digest"] != _digest(command):
+            raise ServiceError(409, "command_conflict", "同一 command_id 的内容发生变化")
+        if not receipt:
+            if command.expected_version_id and (view.current_version is None or
+                    view.current_version.version_id != command.expected_version_id):
+                raise ServiceError(409, "version_conflict", "行程版本已更新")
+            if command.message and self.context.interpreter is None:
+                raise ServiceError(503, "model_not_configured", "自然语言抽取尚未配置")
+            cp = await self.graph.aget_state({"configurable": {"thread_id": view.thread_id}})
+            if cp.next and command.type not in (CommandType.RESUME, CommandType.ACCEPT_INPUT):
+                raise ServiceError(409, "pending_execution", "已有暂停或失败任务，请先恢复")
+            if command.type == CommandType.CONFIRM and (view.current_version is None or
+                    command.plan_id not in {p.id for p in view.current_version.result.plans}):
+                raise ServiceError(409, "plan_not_in_version", "方案不属于当前版本")
+            if command.type == CommandType.RESUME:
+                if not cp.values:
+                    raise ServiceError(409, "nothing_to_resume", "检查点尚未建立，请重试原始命令")
+                if any(task.interrupts for task in cp.tasks):
+                    raise ServiceError(422, "accept_input_required", "待补信息须提交 accept_input")
+        run_id = receipt["run_id"] if receipt else str(uuid4())
+        return CommandExecution(run_id, stream_command(self, user_id, view, command, run_id))
+
+
+async def stream_command(service: EventService, user_id, view, command, run_id):
+    repo, graph = service.repository, service.graph
+    config = {"configurable": {"thread_id": view.thread_id}}
+    metadata = build_trace_metadata(run_id=run_id, trip_id=view.trip_id, thread_id=view.thread_id)
+    def event(kind, node, status, payload=None, version_id=None):
+        return ProgressEvent(run_id=run_id, trip_id=view.trip_id, node=node, event_type=kind,
+                             status=status, payload=payload or {}, version_id=version_id)
+    # 显式禁止框架自动上传原始 state/异常，只另发最小审计记录。
+    with tracing_context(enabled=False):
+        async with repo.command_lock(user_id, view.trip_id):
+            checkpoint = await graph.aget_state(config)
+            cp_id = checkpoint.config["configurable"].get("checkpoint_id") if checkpoint.config else None
+            receipt, replay = await repo.claim_command(user_id, view.trip_id, command.command_id,
+                _digest(command), run_id, cp_id, recovery=command.type == CommandType.RESUME)
+            if receipt["status"] == "done":
+                yield ProgressEvent.model_validate({**receipt["outcome"], "run_id": run_id})
+                yield event("done", "api", receipt["outcome"]["status"])
+                return
+            node = "load_context"
+            try:
+                # 原命令在上次执行中已经推进 checkpoint，则继续/重放该执行。
+                advanced = replay and cp_id != receipt["checkpoint_id"]
+                if (advanced or receipt.get("recovers")) and not checkpoint.next:
+                    updates = None
+                elif advanced or command.type in (CommandType.RESUME, CommandType.ACCEPT_INPUT) and checkpoint.next:
+                    interrupted = any(task.interrupts for task in checkpoint.tasks)
+                    if advanced and interrupted and command.type not in (CommandType.ACCEPT_INPUT,):
+                        updates = None  # 重试原始生成命令，只重新展示暂停问题。
+                    else:
+                        updates = await resume_trip(graph, service.context, user_id=user_id,
+                            trip_id=view.trip_id, thread_id=view.thread_id,
+                            answer=command if interrupted else None, stream=True)
+                else:
+                    updates = await start_trip(graph, service.context, user_id=user_id, trip_id=view.trip_id,
+                        thread_id=view.thread_id, command=command, run_id=receipt["run_id"], stream=True)
+                if updates is not None:
+                    async with _closing(updates):
+                        async for update in updates:
+                            for name in update:
+                                if name == "__interrupt__":
+                                    continue
+                                node = name
+                                await asyncio.to_thread(service.tracing.record, metadata, node=node, status="completed")
+                                yield event("progress", node, "completed")
+                final = await graph.aget_state(config)
+                interrupted = [i for task in final.tasks for i in task.interrupts]
+                if interrupted:
+                    payload = interrupted[0].value
+                    terminal = event(payload["status"], "review_request", payload["status"], payload)
+                else:
+                    version = final.values.get("current_version")
+                    version_id = version["version_id"] if version else None
+                    terminal = event("result", "save_result", final.values.get("status", "failed"),
+                        {"result": final.values.get("result"), "current_version": version}, version_id)
+                    await asyncio.to_thread(service.tracing.record,
+                        build_trace_metadata(run_id=receipt["run_id"], trip_id=view.trip_id,
+                            thread_id=view.thread_id, version_id=version_id), node="terminal", status=terminal.status)
+                # 先落收据再发送终态；发送时断线也不会重复写业务版本。
+                await repo.finish_command(user_id, view.trip_id, command.command_id, terminal.model_dump(mode="json"))
+                yield terminal
+                yield event("done", "api", terminal.status, version_id=terminal.version_id)
+            except asyncio.CancelledError:
+                raise  # 留 running 收据，原 command_id 重试可恢复。
+            except Exception as exc:
+                failed = await graph.aget_state(config)
+                node = next((t.name for t in failed.tasks if t.error), node)
+                await asyncio.to_thread(service.tracing.record, metadata, node=node, status="failed",
+                                        error_type=type(exc).__name__)
+                # 未推进检查点的预检失败无需恢复，可作为终态存储。
+                if failed.config == checkpoint.config and not checkpoint.next:
+                    terminal = event("error", node, "failed", {"code": "command_failed"})
+                    await repo.finish_command(user_id, view.trip_id, command.command_id, terminal.model_dump(mode="json"))
+                raise
+
+
+@asynccontextmanager
+async def _closing(generator):
+    try:
+        yield generator
+    finally:
+        with anyio.CancelScope(shield=True):
+            await generator.aclose()
+
+
+@asynccontextmanager
+async def create_service(settings):
+    pool = await open_pool(settings)
+    tracing = None
+    try:
+        tracing = configure_tracing(settings)
+        # 初始化必须显式执行。这里只检查表是否存在，不偷偷执行 DDL。
+        async with pool.connection() as conn:
+            await conn.execute("SELECT t.trip_id FROM trips t LEFT JOIN trip_versions v ON false LIMIT 0")
+            await conn.execute("SELECT user_id FROM user_preferences LIMIT 0")
+            cur = await conn.execute("SELECT max(v) AS v FROM checkpoint_migrations")
+            if (await cur.fetchone())["v"] != len(create_checkpointer(pool).MIGRATIONS) - 1:
+                raise RuntimeError("检查点 schema 需要显式初始化/升级")
+        async with httpx.AsyncClient() as client:
+            repo = Repository(pool)
+            context = WorkflowContext(repo, Interpreter(client, settings) if settings.model_enabled else None)
+            yield EventService(repo, build_graph(create_checkpointer(pool)), context, tracing)
+    finally:
+        await close_pool(pool)
+        if tracing and tracing.client:
+            await asyncio.to_thread(tracing.client.flush)
+            await asyncio.to_thread(tracing.client.close)

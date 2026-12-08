@@ -27,6 +27,9 @@ async def lifespan(app: FastAPI):
     async with AsyncExitStack() as stack:
         try:
             factory = app.state.service_factory
+            if factory is None and settings.database_url is not None:
+                from .events import create_service
+                factory = create_service
             if factory is not None:
                 # 工厂初始化失败必须阻止启动；不能报告虚假的 ready。
                 app.state.trip_service = await stack.enter_async_context(factory(settings))
@@ -87,3 +90,16 @@ def create_app(*, settings: Settings | None = None,
 
 # 导入模块只构建路由，不读取 .env、不打开连接、不访问模型或追踪服务。
 app = create_app()
+
+
+if __name__ == "__main__":
+    import asyncio
+    import sys
+    import uvicorn
+    # Psycopg 官方明确不支持 Windows 默认 Proactor loop。此启动方式保证
+    # Uvicorn 与连接池使用同一个 Selector loop，不依赖全局策略的隐式行为。
+    server = uvicorn.Server(uvicorn.Config(app, host="127.0.0.1", port=8000))
+    if sys.platform == "win32":
+        asyncio.run(server.serve(), loop_factory=asyncio.SelectorEventLoop)
+    else:
+        asyncio.run(server.serve())

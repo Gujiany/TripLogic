@@ -88,6 +88,7 @@ async def get_trip(trip_id: Identifier, user_id: User, service: Service):
 async def submit_command(trip_id: Identifier, command: TripCommand, request: Request,
                          user_id: User, service: Service):
     execution = await service.prepare_command(user_id, trip_id, command)
+    from .events import to_sse_event
 
     async def stream():
         try:
@@ -98,7 +99,7 @@ async def submit_command(trip_id: Identifier, command: TripCommand, request: Req
                 event = ProgressEvent.model_validate(event)
                 if event.run_id != execution.run_id or event.trip_id != trip_id:
                     raise ValueError("事件关联 ID 不一致")
-                yield {"event": event.event_type, "data": event.model_dump_json()}
+                yield to_sse_event(event)
         except asyncio.CancelledError:
             # sse-starlette 在断连/关闭时取消生成器，必须继续传播取消。
             raise
@@ -108,7 +109,7 @@ async def submit_command(trip_id: Identifier, command: TripCommand, request: Req
             error = ProgressEvent(run_id=execution.run_id, trip_id=trip_id,
                                   node="api", event_type="error", status="failed",
                                   payload={"code": "stream_failed", "message": "运行中断，请查询行程状态后恢复"})
-            yield {"event": "error", "data": error.model_dump_json()}
+            yield to_sse_event(error)
         finally:
             # 显式关闭业务迭代器，执行其 finally 中的连接/锁清理。
             # AnyIO 的断连取消作用域可能持续取消 await；屏蔽清理阶段的取消，

@@ -4,6 +4,7 @@
 """
 from functools import lru_cache
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, HttpUrl, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -15,9 +16,12 @@ class Settings(BaseSettings):
     model_config = SettingsConfigDict(
         env_prefix="TRIPLOGIC_", env_file=Path(__file__).resolve().parents[1] / ".env",
         env_file_encoding="utf-8", extra="ignore", hide_input_in_errors=True,
+        env_ignore_empty=True,
     )
 
     app_name: str = "TripLogic"
+    # P1 只支持固定合成候选；拒绝误配为 live，不能用配置伪装真实数据。
+    candidate_mode: Literal["synthetic"] = "synthetic"
     database_url: SecretStr | None = None
     model_enabled: bool = False
     model_base_url: HttpUrl | None = None

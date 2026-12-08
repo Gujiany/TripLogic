@@ -17,6 +17,8 @@ dist/
 .DS_Store
 *.log
 .env*
+!backend/.env.example
+.pytest_cache/
 
 backend/.venv
 backend/__pycache__

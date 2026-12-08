@@ -1,7 +1,7 @@
 """DeepSeek JSON 抽取边界；模型不负责确认、写库、费用计算或政策裁决。
 
 依据：https://api-docs.deepseek.com/guides/json_mode/
-HTTPX 客户端由应用生命周期创建并注入，复用连接池，不在每次抽取时新建。
+AsyncOpenAI SDK 客户端由应用生命周期创建并注入，不在每次抽取时新建。
 本模块不导入旧 config，不自动调用 API，也不把请求正文或密钥写日志。
 """
 import json
@@ -9,7 +9,8 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Literal
 
-import httpx
+from openai import (APIConnectionError, APIResponseValidationError, APIStatusError,
+                    APITimeoutError, AsyncOpenAI, DefaultAsyncHttpx2Client, Timeout)
 from pydantic import Field, ValidationError, model_validator
 
 from .schemas import Contract, TripRequest, TripVersion, PlanResult, PlanStatus
@@ -18,6 +19,23 @@ from .settings import Settings
 
 class InterpretationError(ValueError):
     """只含稳定错误码，避免 HTTP 异常携带 URL、响应正文或凭据。"""
+
+
+def create_model_client(settings: Settings) -> AsyncOpenAI:
+    """只配置 SDK，不发送请求；调用方须 async with 或 await client.close()。
+
+    DeepSeek 官方使用兼容的 Chat Completions 接口。显式关闭 SDK 重试，
+    保持原调用次数语义；工作流是否恢复由用户/检查点决定。
+    SDK 的默认底层传输仍是 HTTP 客户端，通过 SDK 导出的适配器禁用重定向。
+    """
+    if not settings.model_enabled:
+        raise InterpretationError("model_not_enabled")
+    if settings.model_base_url.host != "api.deepseek.com" or settings.model_base_url.scheme != "https":
+        raise InterpretationError("unsupported_model_provider")
+    return AsyncOpenAI(api_key=settings.model_api_key.get_secret_value(),
+                       base_url=str(settings.model_base_url), max_retries=0,
+                       timeout=Timeout(45, connect=5),
+                       http_client=DefaultAsyncHttpx2Client(follow_redirects=False))
 
 
 class ExtractedCommand(Contract):
@@ -38,7 +56,7 @@ class ExtractedCommand(Contract):
 
 @dataclass
 class Interpreter:
-    client: httpx.AsyncClient
+    client: AsyncOpenAI
     settings: Settings
 
     async def extract(self, message: str, current: TripRequest, *, now: datetime) -> ExtractedCommand:
@@ -61,31 +79,29 @@ class Interpreter:
         content = json.dumps({"now": now.isoformat(), "current_request": current.model_dump(mode="json"),
                               "user_message": message}, ensure_ascii=False)
         try:
-            response = await self.client.post(
-                str(settings.model_base_url).rstrip("/") + "/chat/completions",
-                headers={"Authorization": "Bearer " + settings.model_api_key.get_secret_value()},
-                json={"model": settings.model_name, "messages": [
+            response = await self.client.chat.completions.create(
+                model=settings.model_name, messages=[
                     {"role": "system", "content": system}, {"role": "user", "content": content}],
-                    "response_format": {"type": "json_object"}, "stream": False,
-                    "max_tokens": 4096, "temperature": 0},
-                timeout=httpx.Timeout(45, connect=5), follow_redirects=False,
+                response_format={"type": "json_object"}, stream=False,
+                max_tokens=4096, temperature=0,
             )
-            response.raise_for_status()
-        except httpx.TimeoutException:
+        except APITimeoutError:
             raise InterpretationError("model_timeout") from None
-        except httpx.HTTPStatusError:
+        except APIStatusError:
             raise InterpretationError("model_http_error") from None
-        except httpx.RequestError:
+        except APIConnectionError:
             raise InterpretationError("model_connection_error") from None
+        except (APIResponseValidationError, json.JSONDecodeError, ValidationError):
+            raise InterpretationError("model_output_invalid") from None
         try:
-            choice = response.json()["choices"][0]
-            if choice["finish_reason"] != "stop":
+            choice = response.choices[0]
+            if choice.finish_reason != "stop":
                 raise InterpretationError("model_output_incomplete")
-            text = choice["message"]["content"]
+            text = choice.message.content
             if not isinstance(text, str) or not text.strip():
                 raise InterpretationError("model_output_empty")
             return ExtractedCommand.model_validate_json(text)
-        except (KeyError, IndexError, TypeError, ValueError, ValidationError) as exc:
+        except (AttributeError, IndexError, TypeError, ValueError) as exc:
             if isinstance(exc, InterpretationError):
                 raise
             # 不修复/猜测无效 JSON，不 eval，不将半截输出当作用户需求。

@@ -1,0 +1,9 @@
+# 从 backend 依赖文件相对解析；包含运行依赖，测试环境单独安装此清单即可。
+-r requirements.txt
+pytest==9.2.0
+colorama==0.4.6; sys_platform == "win32"
+iniconfig==2.3.1
+pluggy==1.7.0
+pygments==2.21.0
+# HTTPX 用于 ASGI 接口测试；MCP/LangGraph 也依赖它，运行清单已锁定。
+# 模型调用使用 openai SDK，不再直接使用 HTTPX。

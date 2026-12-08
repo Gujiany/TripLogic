@@ -164,6 +164,14 @@ class Repository:
             trip = await self._trip(conn, user_id, trip_id)
             return trip["commands"].get("receipts", {}).get(command_id)
 
+    async def has_pending_commands(self, user_id, trip_id, *, completed_checkpoint_id):
+        async with self.pool.connection() as conn:
+            trip = await self._trip(conn, user_id, trip_id)
+            # 收据仍 running 但 checkpoint 未从基线推进，表示图尚未启动，
+            # 必须重试原命令；不能用旧完成态结果“恢复”并吞掉未执行的请求。
+            return any(r["status"] == "running" and r["checkpoint_id"] != completed_checkpoint_id
+                       for r in trip["commands"].get("receipts", {}).values())
+
     async def finish_command(self, user_id, trip_id, command_id, outcome):
         async with self.pool.connection() as conn, conn.transaction():
             trip = await self._trip(conn, user_id, trip_id, lock=True)

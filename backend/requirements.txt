@@ -1,3 +1,5 @@
+# 新版 backend 运行环境（包含已验证的传递依赖）；不包含 pytest 等测试依赖。
+# 测试安装 requirements-dev.txt。模型调用使用 OpenAI SDK（DeepSeek 兼容接口）。
 annotated-doc==0.0.7
 annotated-types==0.8.0
 anyio==4.16.0
@@ -43,7 +45,7 @@ pydantic_core==2.50.5
 PyJWT==2.15.1
 python-dotenv==1.2.4
 python-multipart==0.0.34
-pywin32==312
+pywin32==312; sys_platform == "win32"
 pyyaml==6.0.4
 referencing==0.37.0
 requests-toolbelt==1.0.0
@@ -63,3 +65,5 @@ uvicorn==0.55.0
 websockets==17.4
 xxhash==4.1.0
 zstandard==0.26.0
+openai==3.66.0
+jiter==0.19.0

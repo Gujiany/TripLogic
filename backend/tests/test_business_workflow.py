@@ -1,19 +1,21 @@
 """固定回归 + 真 LangGraph；仓库替身/内存 saver 不证明跨进程持久化。
 
-模型协议测试只使用 HTTPX MockTransport，不访问网络、不消费额度。
+模型测试使用 SDK 类型化响应与 AsyncMock，不访问网络、不消费额度。
 """
 import copy
 import json
 import unittest
+from unittest.mock import AsyncMock, MagicMock
 from datetime import datetime
 from pathlib import Path
 
-import httpx
+from openai import APIConnectionError, APIResponseValidationError, APIStatusError, APITimeoutError
+from openai.types.chat import ChatCompletion
 from langgraph.checkpoint.memory import InMemorySaver
 
 from backend.app.api import ServiceError
 from backend.app.candidates import CandidateUnavailable, load_fixed_snapshot, match_snapshot
-from backend.app.interpreter import ExtractedCommand, InterpretationError, Interpreter
+from backend.app.interpreter import ExtractedCommand, InterpretationError, Interpreter, create_model_client
 from backend.app.nodes import WorkflowContext
 from backend.app.planner import plan_trip
 from backend.app.preferences import merge_preferences
@@ -24,6 +26,13 @@ from backend.app.workflow import build_graph, resume_trip, start_trip
 from backend.evals.p0.verify import resolve
 
 DATA = json.loads((Path(__file__).parents[1] / "evals/p0/fixtures.json").read_text("utf-8"))
+
+
+def completion(content, finish_reason="stop"):
+    """使用真实 SDK 响应类型，避免继续依赖旧 HTTP JSON 字典接口。"""
+    return ChatCompletion.model_validate({"id": "test-completion", "object": "chat.completion",
+        "created": 0, "model": "deepseek-flash", "choices": [{"index": 0,
+        "finish_reason": finish_reason, "message": {"role": "assistant", "content": content}}]})
 
 
 def sample(index=0):
@@ -240,9 +249,8 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
         initial = await self.run_command(command_id="g", type="generate")
         old = TripVersion.model_validate(initial["current_version"])
         output = {"intent": "modify", "patch": {"hotel_cap_cents": 45000}, "lock_transport": True}
-        transport = httpx.MockTransport(lambda request: httpx.Response(200, json={"choices": [
-            {"finish_reason": "stop", "message": {"content": json.dumps(output)}}]}))
-        async with httpx.AsyncClient(transport=transport) as client:
+        async with create_model_client(InterpreterTests().settings()) as client:
+            client.chat.completions.create = AsyncMock(return_value=completion(json.dumps(output)))
             self.context.interpreter = Interpreter(client, InterpreterTests().settings())
             paused = await self.run_command(command_id="natural-m", type="modify",
                 expected_version_id=old.version_id, message="酒店上限450，车票别动")
@@ -283,15 +291,16 @@ class InterpreterTests(unittest.IsolatedAsyncioTestCase):
                         model_name="deepseek-flash", model_api_key="test-only-not-a-key")
 
     async def test_json_protocol_and_forbidden_authority(self):
-        def handler(request):
-            body = json.loads(request.content)
-            self.assertEqual(body["response_format"], {"type": "json_object"})
-            self.assertEqual(request.url.path, "/chat/completions")
-            return httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content":
-                json.dumps({"intent": "modify", "patch": {"hotel_cap_cents": 45000}, "lock_transport": True})}}]})
-        async with httpx.AsyncClient(transport=httpx.MockTransport(handler)) as client:
+        output = {"intent": "modify", "patch": {"hotel_cap_cents": 45000}, "lock_transport": True}
+        async with create_model_client(self.settings()) as client:
+            client.chat.completions.create = AsyncMock(return_value=completion(json.dumps(output)))
             extracted = await Interpreter(client, self.settings()).extract("酒店450车票别动", sample(1)[0],
                 now=datetime.fromisoformat(DATA["queried_at"]))
+            arguments = client.chat.completions.create.await_args.kwargs
+            self.assertEqual(arguments["response_format"], {"type": "json_object"})
+            self.assertEqual(arguments["model"], "deepseek-flash")
+            self.assertIs(arguments["stream"], False)
+            self.assertEqual(arguments["max_tokens"], 4096)
         self.assertEqual(extracted.patch.hotel_cap_cents, 45000)
         self.assertTrue(extracted.lock_transport)
         for key in ("confirmed_fields", "preferences", "locked_ids"):
@@ -299,17 +308,36 @@ class InterpreterTests(unittest.IsolatedAsyncioTestCase):
                 ExtractedCommand.model_validate({"intent": "modify", "patch": {key: [] if key != "preferences" else {}}})
 
     async def test_blank_truncated_http_and_invalid_output(self):
-        for response in (
-            httpx.Response(401, text="private error"),
-            httpx.Response(200, json={"choices": [{"finish_reason": "length", "message": {"content": "{}"}}]}),
-            httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "   "}}]}),
-            httpx.Response(200, json={"choices": [{"finish_reason": "stop", "message": {"content": "not-json"}}]}),
+        request = MagicMock()
+        response = MagicMock(status_code=401, headers={}, request=request)
+        for output, expected_code in (
+            (APIStatusError("private error", response=response, body=None), "model_http_error"),
+            (APITimeoutError(request=request), "model_timeout"),
+            (APIConnectionError(request=request), "model_connection_error"),
+            (APIResponseValidationError(response, body=None), "model_output_invalid"),
+            (completion("{}", "length"), "model_output_incomplete"),
+            (completion("   "), "model_output_empty"),
+            (completion(None), "model_output_empty"),
+            (completion("not-json"), "model_output_invalid"),
+            (MagicMock(choices=[]), "model_output_invalid"),
         ):
-            async with httpx.AsyncClient(transport=httpx.MockTransport(lambda request: response)) as client:
+            async with create_model_client(self.settings()) as client:
+                client.chat.completions.create = (AsyncMock(side_effect=output) if isinstance(output, Exception)
+                                                  else AsyncMock(return_value=output))
                 with self.assertRaises(InterpretationError) as error:
                     await Interpreter(client, self.settings()).extract("出差", sample()[0],
                         now=datetime.fromisoformat(DATA["queried_at"]))
                 self.assertNotIn("private", str(error.exception))
+                self.assertEqual(str(error.exception), expected_code)
+
+    async def test_sdk_configuration_and_close(self):
+        client = create_model_client(self.settings())
+        async with client:
+            self.assertEqual(client.base_url.host, "api.deepseek.com")
+            self.assertEqual(client.max_retries, 0)
+            self.assertEqual(client.timeout.connect, 5)
+            self.assertEqual(client.timeout.read, 45)
+        self.assertTrue(client.is_closed())
 
 
 if __name__ == "__main__":

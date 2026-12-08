@@ -147,7 +147,7 @@ AMAP_MAPS_API_KEY=填入高德Web服务Key
 
 `build_graph()` 必须显式传入检查点实现，调用时用 `context=WorkflowContext(repository=..., interpreter=...)` 注入依赖。首次执行使用 `start_trip()`，传用户、行程、会话 ID 和 `TripCommand`。已有暂停任务拒绝新命令；同会话的并发互斥和所有权最终仍需由第三步数据库/服务执行。读取当前版本、提交、确认均通过仓库协议，失败规划不写新版本；提交成功但检查点未保存时，仓库须按 `(trip_id, command_id)` 幂等重放。
 
-模型沿用现有 DeepSeek 供应商，由调用方持有 `httpx.AsyncClient` 并注入 `Interpreter(client, settings)`；配置仍从后端读取，不读取根目录旧密钥。请求显式使用 JSON mode、超时与禁止重定向；截断、空白、非法输出和 HTTP 失败返回稳定错误。模型禁止声明确认、改写长期偏好或编造锁定 ID；“车票别动”由代码解析当前所选票。测试使用 MockTransport，本轮没有真实模型请求或扣费。
+模型沿用现有 DeepSeek 供应商，使用 OpenAI 官方 Python SDK 的 `AsyncOpenAI` 调用兼容的 Chat Completions 接口。`create_model_client(settings)` 统一设置地址、密钥、45 秒超时/5 秒连接超时、禁用重定向与 `max_retries=0`，由服务生命周期创建、复用并关闭；未启用模型不创建客户端。配置仍从后端读取，不读取根目录旧密钥。请求使用 JSON mode，读取 SDK 类型化响应；SDK 超时、状态码和连接异常映射为既有稳定错误。截断、空白及非法 JSON 校验保持不变。模型禁止声明确认、改写长期偏好或编造锁定 ID；“车票别动”由代码解析当前所选票。模型测试使用 SDK 响应类型与 AsyncMock，不发真实模型请求。
 
 `fixture-v1` 只支持上海人民广场—杭州测试会议中心的 2026-12-10 场景，以及北京国贸—上海测试办公室的 2026-12-10/11 场景。超出范围返回数据不可用，不猜价格、路线或默认需求。规划器仅支持固定快照的对称接驳、路线 uses 与酒店接待时段，拒绝 live 数据；真实路线计费和确认前复查留至 P2。`expected` 和评测判定器不进入生产模块。
 
@@ -155,7 +155,7 @@ AMAP_MAPS_API_KEY=填入高德Web服务Key
 
 本步验证：全套 29 项测试通过（包括入口层 16 项），生产规划器覆盖 P0 的 11 个固定场景和原有边界；P0 独立判定器回归、`pip check`、`git diff --check` 均通过。验证命令沿用上一节。
 
-官方依据：[LangGraph Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api)、[人工暂停与恢复](https://docs.langchain.com/oss/python/langgraph/interrupts)、[检查点持久化](https://docs.langchain.com/oss/python/langgraph/persistence)、[HTTPX 异步客户端](https://www.python-httpx.org/async/)、[DeepSeek JSON mode](https://api-docs.deepseek.com/guides/json_mode/)。
+官方依据：[LangGraph Graph API](https://docs.langchain.com/oss/python/langgraph/graph-api)、[人工暂停与恢复](https://docs.langchain.com/oss/python/langgraph/interrupts)、[检查点持久化](https://docs.langchain.com/oss/python/langgraph/persistence)、[OpenAI Python SDK](https://github.com/openai/openai-python)、[DeepSeek JSON mode](https://api-docs.deepseek.com/guides/json_mode/)。
 
 ## P1 存储、事件与追踪（2026-12-08）
 
@@ -185,6 +185,51 @@ AMAP_MAPS_API_KEY=填入高德Web服务Key
 验收命令仍用 `python -B -m unittest discover -s backend/tests -v`。新增 `test_storage_events.py` 离线验证事件接线、终态重放、断连/失败恢复、预检和脱敏。真实 PostgreSQL 测试仅在进程环境显式设置 `TRIPLOGIC_TEST_DATABASE_URL` 时启用（使用测试专用库，会创建表并写入唯一测试行程）；测试会关闭并重建连接池/图，再核对待补信息、当前版本、锁互斥、偏好合并、确认及失败保留。未配置时显示 skipped，不能计为数据库通过。
 
 本步结果：37 项测试中 36 项通过、1 项真实 PostgreSQL 集成测试因缺连接而跳过；P0 11/11 场景与边界回归、pip check、git diff --check 通过。当前未配置真实数据库与在线追踪；仅离线协议验证通过，不标记 P1 整体完成。官方依据：[Psycopg 连接池](https://www.psycopg.org/psycopg3/docs/advanced/pool.html)、[Windows 异步限制](https://www.psycopg.org/psycopg3/docs/advanced/async.html)、[LangGraph 检查点](https://reference.langchain.com/python/langgraph/checkpoints)、[PostgreSQL 锁](https://www.postgresql.org/docs/current/explicit-locking.html)、[LangSmith 隐私过滤](https://docs.langchain.com/langsmith/mask-inputs-outputs)。
+
+## P1 流程、恢复与配置验收（2026-12-08）
+
+`test_p1_flow.py` 将现有 11 个固定场景同时接入独立规划器和 FastAPI + EventService + 真实 LangGraph，校验 SSE 终态、补齐、确认、修改成功及失败保留。仓库替身仅用于离线验证，不证明数据库能力。HTTPX ASGITransport 不自动触发 lifespan，测试显式管理应用生命周期；不调用真实模型或供应商。
+
+`test_p1_recovery.py` 包含三个真实 PostgreSQL 测试：待补信息恢复、当前版本与确认状态恢复、业务 commit 成功但 checkpoint 未写时的恢复与重复提交。每轮关闭整个应用、连接池和图后重建，不复用旧 saver。只有进程环境显式提供 `TRIPLOGIC_TEST_DATABASE_URL` 才执行；缺失时明确 skipped，已提供但连接或断言失败则测试失败，不降级内存数据库。测试会初始化专用测试库并保留唯一测试行程，不要使用生产库。
+
+运行依赖与测试依赖分别在 `backend/requirements.txt`、`backend/requirements-dev.txt` 管理。模型调用锁定 openai SDK；HTTPX 用于 ASGI 接口测试和供应商 MCP 传输，HTTPX/HTTPX2 还分别被框架、SDK 等包依赖，不应为迁移模型调用而卸载。根目录执行：
+
+```powershell
+.\backend\.venv\Scripts\python.exe -m pip install -r backend/requirements-dev.txt
+.\backend\.venv\Scripts\python.exe -B -m pytest backend/tests -q
+# 仅执行三项真实恢复验收（需已安全设置测试库环境变量）
+.\backend\.venv\Scripts\python.exe -B -m pytest backend/tests/test_p1_recovery.py -q
+```
+
+本地配置使用 `backend/.env.example`；仅在尚无 `.env` 时复制为 `backend/.env`，已有配置请手工合并，勿覆盖凭据。模板为空的值按未配置处理；模型与追踪默认关闭。`TRIPLOGIC_CANDIDATE_MODE=synthetic` 是 P1 唯一支持的候选模式，其他值会校验失败。`.env` 继续被忽略，仅允许提交 `.env.example`。生产初始化与启动仍使用上一节的 `python -m backend.app.db`、`python -m backend.app.main`。
+
+恢复与并发拒绝现使用同一个只读校验函数，在 HTTP 预检和会话锁内各执行一次。锁内重新读取当前版本，在写收据或启动图前拒绝过期请求。已完成且没有待执行节点/未结收据的会话收到新 resume 时返回 `nothing_to_resume`；一次无效请求不新增 checkpoint，不阻塞后续命令。已开始的幂等重试不重新检查旧基准版本，以保留业务提交后的正常恢复；图已完成但终态收据尚未写入的情况只补全收据。旧版本请求在预检后被其他请求超越时，以 SSE error 拒绝，当前方案和已完成检查点不变。
+
+新增回归先在旧实现复现两项失败，再验证修复：完成态无效 resume、预检后版本变化、恢复请求被另一恢复抢先完成、终态收据写入失败后补全。仅写收据而图未启动时拒绝使用旧完成结果，要求重试原命令。未对历史失败检查点执行自动删除或重写。
+
+本次验证：`pytest backend/tests -q` 为 **56 passed、4 skipped、32 subtests passed**。4 个 skipped 均为缺少专用数据库连接的真实 PostgreSQL 测试（新文件 3 项、原有集成测试 1 项）；不是数据库验收通过。P0 11/11 场景及边界探针、开发依赖安装、pip check、git diff --check 均通过；已验证模板能加载且 `.env` 仍被忽略。LangSmith 线上验证仍未执行。
+
+调用依据：[pytest fixtures](https://docs.pytest.org/en/stable/how-to/fixtures.html)、[HTTPX ASGI 生命周期](https://www.python-httpx.org/advanced/transports/)、[LangGraph interrupt 与恢复](https://docs.langchain.com/oss/python/langgraph/interrupts)。后续真实 PostgreSQL 验收已通过，最新结论见 TODO；LangSmith 在线追踪仍待验收，P1 整体未关闭。
+
+## SDK 迁移检查（2026-12-09）
+
+模型调用已迁移为 `AsyncOpenAI.chat.completions.create()`，锁定 `openai==3.66.0`。沿用 `TRIPLOGIC_MODEL_ENABLED`、`TRIPLOGIC_MODEL_BASE_URL`、`TRIPLOGIC_MODEL_NAME`、`TRIPLOGIC_MODEL_API_KEY`，仍请求 DeepSeek，无需配置 OPENAI_API_KEY，也不迁移或重写本地凭据。应用启动时创建 SDK 客户端，关闭时释放资源；SDK 默认重试被显式禁用，维持既有工作流重试语义。
+
+逐项检查结果：抽取器的手写 HTTP POST、响应字典解析和 HTTPX 异常分支已改为 SDK 方法、类型化响应及 SDK 异常；模型测试改为 SDK 类型与 AsyncMock；依赖、配置模板、README 和 TODO 同步更新。JSON mode、用户确认、锁定项和规划规则保持原契约。
+
+全仓包含忽略目录的检查仍有以下 HTTPX 命中，均有明确用途：
+
+| 保留位置 | 用途 |
+| --- | --- |
+| `backend/tests/test_p1_flow.py` | HTTPX ASGITransport 请求被测 FastAPI 应用 |
+| `backend/test_transport_apis.py` | 飞常准/高德 MCP SDK 的 HTTP 传输客户端 |
+| `backend/app/interpreter.py` 的 DefaultAsyncHttpx2Client | OpenAI SDK 导出的传输适配器，仅配置禁用重定向，无手写模型请求 |
+| 依赖清单 | SDK、MCP、LangGraph/LangSmith 仍依赖 HTTPX/HTTPX2 及相关传输包 |
+| `.claude/skills/query-info/script/agent.py`、`tests/test_information_query_agent.py` | 旧版天气查询与说明，按既定 P4 退役，不属于模型调用 |
+
+官方依据：[DeepSeek 兼容 SDK 示例](https://api-docs.deepseek.com/)、[OpenAI SDK 异步、重试和资源管理](https://github.com/openai/openai-python)。
+
+迁移回归：61 项测试及 32 个子断言通过，零跳过；真实 PostgreSQL 在独立 schema `p1_sdk_27f99a82203a` 验证，P0 回归、依赖安装/一致性和补丁格式检查通过。模型使用 SDK 类型与模拟方法验证，未发起真实模型调用。全仓复查未发现模型路径残留的手写 HTTP POST、响应 JSON 解析或 HTTPX 异常分支。
 
 ## 后续架构与存储
 

@@ -6,16 +6,15 @@ advisory lock 仅限制同一 thread 的图写入；节点仍用短事务保存�
 import asyncio
 import hashlib
 import json
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from uuid import uuid4
 
-import httpx
 import anyio
 from langsmith import tracing_context
 
 from .api import CommandExecution, ServiceError
 from .db import close_pool, create_checkpointer, open_pool
-from .interpreter import Interpreter
+from .interpreter import Interpreter, create_model_client
 from .nodes import WorkflowContext
 from .repository import Repository
 from .schemas import CommandType, PreferenceView, ProgressEvent, TripRequest
@@ -32,6 +31,35 @@ def _digest(command):
     if data.get("request_patch") and data["request_patch"].get("confirmed_fields"):
         data["request_patch"]["confirmed_fields"].sort()
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
+
+
+async def _validate_new_command(service, view, command, checkpoint):
+    """只读校验：既用于 HTTP 预检，也在会话锁内、任何收据/图写入前调用。
+
+    不对已开始的幂等重试重新检查旧版本，否则“版本已提交但检查点未保存”
+    的正常恢复会被拒绝。新请求则必须以锁内最新业务版本为依据。
+    """
+    if command.expected_version_id and (view.current_version is None or
+            view.current_version.version_id != command.expected_version_id):
+        raise ServiceError(409, "version_conflict", "行程版本已更新")
+    if command.message and service.context.interpreter is None:
+        raise ServiceError(503, "model_not_configured", "自然语言抽取尚未配置")
+    if checkpoint.next and command.type not in (CommandType.RESUME, CommandType.ACCEPT_INPUT):
+        raise ServiceError(409, "pending_execution", "已有暂停或失败任务，请先恢复")
+    if command.type == CommandType.CONFIRM and (view.current_version is None or
+            command.plan_id not in {p.id for p in view.current_version.result.plans}):
+        raise ServiceError(409, "plan_not_in_version", "方案不属于当前版本")
+    if command.type == CommandType.RESUME:
+        # 存在历史 checkpoint 不等于有待恢复执行。唯一的完成态例外是：
+        # 图已结束，但断连发生在终态收据提交前，此时只补全收据，不重新入图。
+        cp_id = checkpoint.config["configurable"].get("checkpoint_id") if checkpoint.config else None
+        pending_receipt = (await service.repository.has_pending_commands(
+                               view.user_id, view.trip_id, completed_checkpoint_id=cp_id)
+                           if not checkpoint.next else False)
+        if not checkpoint.values or (not checkpoint.next and not pending_receipt):
+            raise ServiceError(409, "nothing_to_resume", "没有待恢复任务")
+        if any(task.interrupts for task in checkpoint.tasks):
+            raise ServiceError(422, "accept_input_required", "待补信息须提交 accept_input")
 
 
 class EventService:
@@ -77,22 +105,8 @@ class EventService:
         if receipt and receipt["digest"] != _digest(command):
             raise ServiceError(409, "command_conflict", "同一 command_id 的内容发生变化")
         if not receipt:
-            if command.expected_version_id and (view.current_version is None or
-                    view.current_version.version_id != command.expected_version_id):
-                raise ServiceError(409, "version_conflict", "行程版本已更新")
-            if command.message and self.context.interpreter is None:
-                raise ServiceError(503, "model_not_configured", "自然语言抽取尚未配置")
             cp = await self.graph.aget_state({"configurable": {"thread_id": view.thread_id}})
-            if cp.next and command.type not in (CommandType.RESUME, CommandType.ACCEPT_INPUT):
-                raise ServiceError(409, "pending_execution", "已有暂停或失败任务，请先恢复")
-            if command.type == CommandType.CONFIRM and (view.current_version is None or
-                    command.plan_id not in {p.id for p in view.current_version.result.plans}):
-                raise ServiceError(409, "plan_not_in_version", "方案不属于当前版本")
-            if command.type == CommandType.RESUME:
-                if not cp.values:
-                    raise ServiceError(409, "nothing_to_resume", "检查点尚未建立，请重试原始命令")
-                if any(task.interrupts for task in cp.tasks):
-                    raise ServiceError(422, "accept_input_required", "待补信息须提交 accept_input")
+            await _validate_new_command(self, view, command, cp)
         run_id = receipt["run_id"] if receipt else str(uuid4())
         return CommandExecution(run_id, stream_command(self, user_id, view, command, run_id))
 
@@ -109,6 +123,13 @@ async def stream_command(service: EventService, user_id, view, command, run_id):
         async with repo.command_lock(user_id, view.trip_id):
             checkpoint = await graph.aget_state(config)
             cp_id = checkpoint.config["configurable"].get("checkpoint_id") if checkpoint.config else None
+            existing = await repo.find_command(user_id, view.trip_id, command.command_id)
+            if not existing:
+                # prepare_command 到 SSE 开始之间可能已有其他请求完成。
+                # 必须重新读取，而不是使用闭包中旧 view；拒绝发生在 claim 和
+                # start_trip 之前，不能靠 load_context 抛错留下失败检查点。
+                current = await repo.load_trip(user_id, view.trip_id)
+                await _validate_new_command(service, current, command, checkpoint)
             receipt, replay = await repo.claim_command(user_id, view.trip_id, command.command_id,
                 _digest(command), run_id, cp_id, recovery=command.type == CommandType.RESUME)
             if receipt["status"] == "done":
@@ -194,9 +215,14 @@ async def create_service(settings):
             cur = await conn.execute("SELECT max(v) AS v FROM checkpoint_migrations")
             if (await cur.fetchone())["v"] != len(create_checkpointer(pool).MIGRATIONS) - 1:
                 raise RuntimeError("检查点 schema 需要显式初始化/升级")
-        async with httpx.AsyncClient() as client:
+        async with AsyncExitStack() as resources:
             repo = Repository(pool)
-            context = WorkflowContext(repo, Interpreter(client, settings) if settings.model_enabled else None)
+            # 未启用模型时不构造 SDK 客户端；启用时由同一生命周期复用并关闭。
+            interpreter = None
+            if settings.model_enabled:
+                client = await resources.enter_async_context(create_model_client(settings))
+                interpreter = Interpreter(client, settings)
+            context = WorkflowContext(repo, interpreter)
             yield EventService(repo, build_graph(create_checkpointer(pool)), context, tracing)
     finally:
         await close_pool(pool)

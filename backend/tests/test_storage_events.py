@@ -39,6 +39,10 @@ class ReceiptRepository(RepositoryStub):
     async def find_command(self, user_id, trip_id, command_id):
         return self.receipts.get(command_id)
 
+    async def has_pending_commands(self, user_id, trip_id, *, completed_checkpoint_id):
+        return any(r["status"] == "running" and r["checkpoint_id"] != completed_checkpoint_id
+                   for r in self.receipts.values())
+
     async def claim_command(self, user_id, trip_id, command_id, digest, run_id, checkpoint_id, *, recovery=False):
         existing = self.receipts.get(command_id)
         if existing:
@@ -113,6 +117,82 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(recovered[-2].status, "ready")
         self.assertEqual(self.repo.receipts["g"]["status"], "done")
         self.assertEqual(len(self.repo.commits), 1)
+
+    async def test_completed_resume_does_not_poison_checkpoint(self):
+        await self.execute(command_id="g", type="generate")
+        config = {"configurable": {"thread_id": "t"}}
+        before = await self.service.graph.aget_state(config)
+        with self.assertRaises(ServiceError) as error:
+            await self.execute(command_id="invalid-resume", type="resume")
+        self.assertEqual(error.exception.error.code, "nothing_to_resume")
+        after = await self.service.graph.aget_state(config)
+        self.assertEqual(after.config, before.config)
+        self.assertFalse(after.next)
+        self.assertNotIn("invalid-resume", self.repo.receipts)
+        version = self.repo.view.current_version
+        valid = await self.execute(command_id="valid", type="modify", expected_version_id=version.version_id,
+                                   request_patch={"budget_cents": 100000})
+        self.assertEqual(valid[-2].status, "ready")
+
+    async def test_stale_prepared_command_is_rejected_before_graph_write(self):
+        await self.execute(command_id="g", type="generate")
+        version = self.repo.view.current_version
+        command = TripCommand(command_id="stale", type="modify", expected_version_id=version.version_id,
+                              request_patch={"budget_cents": 90000})
+        prepared = await self.service.prepare_command("u", "trip", command)
+        await self.execute(command_id="winner", type="modify", expected_version_id=version.version_id,
+                           request_patch={"budget_cents": 80000})
+        config = {"configurable": {"thread_id": "t"}}
+        before = await self.service.graph.aget_state(config)
+        with self.assertRaises(ServiceError) as error:
+            [e async for e in prepared.events]
+        self.assertEqual(error.exception.error.code, "version_conflict")
+        after = await self.service.graph.aget_state(config)
+        self.assertEqual(after.config, before.config)
+        self.assertFalse(after.next)
+        self.assertNotIn("stale", self.repo.receipts)
+        valid = await self.execute(command_id="valid", type="modify",
+            expected_version_id=self.repo.view.current_version.version_id, request_patch={"budget_cents": 100000})
+        self.assertEqual(valid[-2].status, "ready")
+
+    async def test_prepared_resume_is_rechecked_after_another_recovery(self):
+        self.repo.fail_after_commit = True
+        with self.assertRaises(RuntimeError):
+            await self.execute(command_id="g", type="generate")
+        prepared = await self.service.prepare_command("u", "trip", TripCommand(command_id="late", type="resume"))
+        await self.execute(command_id="winner", type="resume")
+        config = {"configurable": {"thread_id": "t"}}
+        before = await self.service.graph.aget_state(config)
+        with self.assertRaises(ServiceError) as error:
+            [e async for e in prepared.events]
+        self.assertEqual(error.exception.error.code, "nothing_to_resume")
+        assert (await self.service.graph.aget_state(config)).config == before.config
+        assert "late" not in self.repo.receipts
+
+    async def test_completed_graph_with_unfinished_receipt_can_finalize(self):
+        original = self.repo.finish_command
+
+        async def fail_finish(*args):
+            raise RuntimeError("test receipt write failed")
+        self.repo.finish_command = fail_finish
+        with self.assertRaises(RuntimeError):
+            await self.execute(command_id="g", type="generate")
+        assert not (await self.service.graph.aget_state({"configurable": {"thread_id": "t"}})).next
+        self.repo.finish_command = original
+        recovered = await self.execute(command_id="recover", type="resume")
+        assert recovered[-2].status == "ready"
+        assert len(self.repo.commits) == 1
+        assert self.repo.receipts["g"]["status"] == "done"
+
+    async def test_unstarted_receipt_cannot_reuse_previous_completed_result(self):
+        await self.execute(command_id="g", type="generate")
+        cp = await self.service.graph.aget_state({"configurable": {"thread_id": "t"}})
+        self.repo.receipts["not-started"] = {"status": "running", "checkpoint_id": cp.config["configurable"]["checkpoint_id"]}
+        with self.assertRaises(ServiceError) as error:
+            await self.execute(command_id="invalid-resume", type="resume")
+        assert error.exception.error.code == "nothing_to_resume"
+        assert self.repo.receipts["not-started"]["status"] == "running"
+        assert (await self.service.graph.aget_state({"configurable": {"thread_id": "t"}})).config == cp.config
 
 
 class TraceTests(unittest.TestCase):

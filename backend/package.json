@@ -1,0 +1,7 @@
+{
+  "name": "triplogic-provider-tools",
+  "private": true,
+  "dependencies": {
+    "@fly-ai/flyai-cli": "1.0.16"
+  }
+}

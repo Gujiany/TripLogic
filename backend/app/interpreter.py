@@ -13,7 +13,7 @@ from openai import (APIConnectionError, APIResponseValidationError, APIStatusErr
                     APITimeoutError, AsyncOpenAI, DefaultAsyncHttpx2Client, Timeout)
 from pydantic import Field, ValidationError, model_validator
 
-from .schemas import Contract, TripRequest, TripVersion, PlanResult, PlanStatus
+from .schemas import Contract, QuestionDraft, TripRequest, TripVersion, PlanResult, PlanStatus
 from .settings import Settings
 
 
@@ -43,6 +43,7 @@ class ExtractedCommand(Contract):
     patch: TripRequest
     lock_transport: bool = False
     clarifications: list[str] = Field(default_factory=list)
+    questions: list[QuestionDraft] = Field(default_factory=list, max_length=3)
 
     @model_validator(mode="after")
     def forbid_model_authority(self):
@@ -51,6 +52,8 @@ class ExtractedCommand(Contract):
         forbidden = {"confirmed_fields", "preferences", "locked_ids"}
         if forbidden & self.patch.model_fields_set:
             raise ValueError("模型不能声明确认、改写长期偏好或编造锁定 ID")
+        if len({question.kind for question in self.questions}) != len(self.questions):
+            raise ValueError("同类选择题不能重复")
         return self
 
 
@@ -72,6 +75,12 @@ class Interpreter:
             "有歧义写入 clarifications，不替用户决定。此次例外放 trip_overrides。"
             "禁止生成 preferences、confirmed_fields、locked_ids。用户要求车票别动时"
             "设置 lock_transport=true，由代码解析当前车票。policy 只有明确版本和出处才 provided。"
+            "首次生成时，根据本次需求给出 0 到 3 道选择题；每题只给 kind 和自然的中文 prompt，"
+            "由应用提供固定选项。本次取舍未知可问 priority；提到报销但缺上限可问 reimbursement；"
+            "当天往返或提前留宿有实际取舍且未说明可问 stay。避免重复询问已经明确的信息。"
+            "明确的报销额度写 reimbursement_cap_cents，个人预算另记；有报销不代表有预算数字。"
+            "已明确的行程倾向写 trip_overrides，舒适用 ranking=comfort，稳妥用 ranking=reliability，"
+            "当天往返用 stay=same_day，可提前一晚用 stay=overnight_allowed。修改不重复出首轮选择题。"
             "示例 json：{\"intent\":\"modify\",\"patch\":{\"hotel_cap_cents\":45000},"
             "\"lock_transport\":true,\"clarifications\":[]}。以下 schema 是完整输出约束："
             + json.dumps(ExtractedCommand.model_json_schema(), ensure_ascii=False)
@@ -120,6 +129,9 @@ async def extract_request_patch(interpreter: Interpreter, message: str, current:
 
 def explain_result(result: PlanResult, previous: TripVersion | None = None) -> str:
     """由已计算字段解释，避免二次模型调用杜撰价格；可直接用于审核页面。"""
+    if result.status == PlanStatus.RECOMMENDED:
+        return (f"找到 {len(result.plans)} 个可选择方案；酒店按参考价推荐，完整总价及逐晚政策合规性尚未验证。"
+                "可保存并确认采用安排；确认不代表下单或库存保证，最终房型、含税价与库存以飞猪页面为准。")
     if result.status == PlanStatus.FEASIBLE:
         best = result.plans[0]
         return (f"固定候选中找到 {len(result.plans)} 个可行方案；首选总价 {best.total_cents // 100}"

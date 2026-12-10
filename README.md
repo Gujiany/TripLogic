@@ -46,7 +46,24 @@ TripLogic/
 └── TODO.md
 ```
 
-目录中仍有旧版 CLI、AgentScope 代码与根目录依赖文件。新版优先使用 `backend/` 中的环境和依赖；旧版退役安排在 P4，旧版说明及历史指标可查 Git 历史。React 前端待后续实现，持久化待真实数据库验收；FastAPI 入口与工作流见下文。
+目录中仍有旧版 CLI、AgentScope 代码与根目录依赖文件。新版使用 `backend/` 中的环境和依赖，旧版说明及历史指标可查 Git 历史。`frontend/` 提供首轮输入和需求补齐界面；FastAPI 入口与工作流见下文。
+
+### 首轮需求补齐（P2.1）
+
+在仓库根目录启动已配置模型和数据库的后端，再在另一终端启动前端：
+
+```powershell
+.\backend\.venv\Scripts\python.exe -B -m backend.app.main
+```
+
+```powershell
+npm --prefix frontend ci
+npm --prefix frontend run dev
+```
+
+Vite 将 `/trips` 转发到 `http://127.0.0.1:8000`，可以用 `TRIPLOGIC_BACKEND_URL` 指向其他本地端口。前端默认使用本地开发用户 `triplogic-local`。输入首条需求后，工作流返回已知字段和当次选择题；刷新时，通过 `GET /trips/{trip_id}` 恢复同一批题目。提交 `accept_input` 时用 `answers` 传 `{题目 ID: {option_id, amount_cents?}}`，缺失的行程字段通过 `request_patch` 补齐。金额以整数分传输，报销上限与个人预算分别记录。
+
+构建检查使用 `npm --prefix frontend run build`。P2.1 记录当次倾向和报销额度，真实查询中的筛选、排序和报销校验在后续 P2 接入。
 
 在项目根目录用 PowerShell 创建或安装后端环境：
 
@@ -85,7 +102,8 @@ AMAP_MAPS_API_KEY=填入高德Web服务Key
 在项目根目录运行：
 
 ```powershell
-.\backend\.venv\Scripts\python.exe backend/test_transport_apis.py
+.\backend\.venv\Scripts\python.exe backend/test_transport_apis.py --provider variflight
+.\backend\.venv\Scripts\python.exe backend/test_transport_apis.py --provider amap
 ```
 
 该测试会发起真实请求，按账号实际规则消耗额度。除检查 isError 外，还需检查业务内容；当前两个接口的数据位于 `content[].text`，`structuredContent=null` 不表示失败。火车余票中的 `ticketLeft=99` 含义待核实，暂不解释为精确剩余张数。
@@ -230,6 +248,51 @@ AMAP_MAPS_API_KEY=填入高德Web服务Key
 官方依据：[DeepSeek 兼容 SDK 示例](https://api-docs.deepseek.com/)、[OpenAI SDK 异步、重试和资源管理](https://github.com/openai/openai-python)。
 
 迁移回归：61 项测试及 32 个子断言通过，零跳过；真实 PostgreSQL 在独立 schema `p1_sdk_27f99a82203a` 验证，P0 回归、依赖安装/一致性和补丁格式检查通过。模型使用 SDK 类型与模拟方法验证，未发起真实模型调用。全仓复查未发现模型路径残留的手写 HTTP POST、响应 JSON 解析或 HTTPX 异常分支。
+
+## FlyAI 酒店接入（2026-12-10）
+
+酒店查询已接入官方 `@fly-ai/flyai-cli@1.0.16`，由 Python 异步业务调用。真实 Key 仅放本地 `backend/.env` 的 `FLYAI_API_KEY`；`TRIPLOGIC_HOTEL_PROVIDER=flyai` 启用，默认 `synthetic` 保留原离线回归。需要 Node.js 18 或以上；在 backend 目录执行 `npm ci --ignore-scripts` 安装锁定依赖，或从根目录执行 `npm --prefix backend ci --ignore-scripts`。客户端启动不搜索酒店；命令取消或超时终止查询进程，Key 仅通过子进程环境传递，不进入命令行、日志或检查点。
+
+本次首先接通酒店供应商，交通与路线仍为原 fixture-v1 范围，不能宣称任意城市的真实行程能力。酒店模式与 `TRIPLOGIC_CANDIDATE_MODE=synthetic` 分开配置；组合候选标记为 mixed。修改酒店上限时先复用原交通，再按住宿区间查询酒店；锁定酒店时保留产品，不搜索替代酒店。不同酒店的真实接驳尚未接入，原样本酒店路线会移除，结果明确为 `data_unavailable`，不会用样本通勤冒充真实路线。
+
+真实返回目前为酒店搜索列表：保留酒店 ID、地址、参考价、查询时间和链接；未返回房型／报价 ID、逐晚含税价、库存、接待时段或报价有效期。不把参考价填成逐晚价格，不平均分配全程价，不默认真实酒店 14 点入住／12 点退房。`router.feizhu.com` 的供应商返回链接保留为需重新核对的普通入口，未验证为带日期及房型的候选深链。
+
+酒店确认已调整为用户确认采用行程安排，不以酒店验价或库存验证作为前置条件，也不自动重复调用酒店搜索。手动 `--recheck` 仅对比搜索信息，仍不生成房型报价／库存 verified 结果。真实交通整体为 live 的确认限制仍保留，等待其独立接入。
+
+当交通、路线与已知硬约束可检查、酒店具备参考价时，规划器可返回 `recommended`，保存和确认方式与已有方案相同；确认不表示已预订或库存保证。`total_cents` 继续为 null，保留未知费用和 warnings，不能据此宣称满足总预算或逐晚政策。参考价不乘晚数伪造完整房费；成本排序区分完整总价和酒店参考价，时间／通勤排序使用实际指标。缺交通费用、路线、已知超预算、锁定冲突仍按原规则处理；政策本身未提供仍保留原核对流程。
+
+手动验证（日期替换为实际未来日期，`--recheck` 会额外查询一次）：
+
+```powershell
+.\backend\.venv\Scripts\python.exe -B -m backend.test_transport_apis --provider hotel --city 上海 --check-in 2026-12-11 --check-out 2026-12-12 --max-price 450 --recheck
+```
+
+2026-12-10 真实查询返回 10 个酒店，业务 status=0，展示价可解析；再次搜索结果为 unverified，不代表房型库存、逐晚报价或实际预订验收通过。裸 Bearer MCP 初始化／发现返回 401，官方 CLI 查询成功，因此复用官方客户端协议而不自行复制其客户端签名。来源：[官方酒店搜索契约](https://github.com/alibaba-flyai/flyai-skill/blob/main/skills/flyai/references/search-hotel.md)、[控制台](https://flyai.open.fliggy.com/console)。上述接入状态取代前文关于运行时酒店只用固定数据的旧描述；P0/P1 固定样本继续保留。
+
+本次验证：`python -B -m pytest backend/tests -q` 为 **66 passed、4 skipped、32 subtests passed**；4 项跳过均因未配置专用真实数据库测试连接。新增 9 项酒店测试覆盖解析、未知报价、查询范围、失败保留、确认拒绝及子进程取消。P0 11/11 场景和边界、`pip check`、`git diff --check` 通过；本地 Key 被 Git 忽略，修改文件中未发现该 Key。此结果不代表 P2 整体验收或真实 PostgreSQL 新快照恢复验收完成。
+
+### 三方 MCP 与 ReAct 查询（P2.2）
+
+`backend/app/mcp_tools.py` 用已锁定的 MCP Python SDK 发现和调用三家工具。飞常准与高德连接各自的远程服务；飞猪通过进程内 FastMCP 公开 `search_hotels`，查询仍由现有 FlyAI 官方 CLI 执行。工具按供应商命名区分，模型通过同一条 ReAct 循环选择工具和补查。酒店展示价沿用参考价口径。
+
+配置沿用本地 `backend/.env` 中的 `VARIFLIGHT_API_KEY`、`AMAP_MAPS_API_KEY`、`FLYAI_API_KEY` 和模型设置。使用真实模型查询前需启用 `TRIPLOGIC_MODEL_ENABLED=true`，以下查询会使用模型及供应商额度：
+
+```powershell
+.\backend\.venv\Scripts\python.exe -B -m backend.test_transport_apis --provider react --same-day --message "查询明天上海到杭州的高铁，定位其中一班车的到达站"
+.\backend\.venv\Scripts\python.exe -B -m backend.test_transport_apis --provider react --message "查明天入住、住一晚的上海酒店，用查到的酒店地址规划到上海虹桥站的驾车接驳"
+```
+
+`--same-day` 将酒店从该次工具目录中排除。现有 `--provider variflight`、`amap`、`hotel` 单接口探针继续可用，也走共用 MCP 客户端。
+
+### 真实行程规划与预订入口（P2.3）
+
+要从行程 API 或 React 页面查询真实候选，在本地 `backend/.env` 启用 `TRIPLOGIC_CANDIDATE_MODE=live` 和 `TRIPLOGIC_MODEL_ENABLED=true`，填写模型、飞常准和高德配置；住宿查询还需 `FLYAI_API_KEY` 及已安装的官方 CLI。默认 `synthetic` 用于原有固定回归。
+
+ReAct 先查询去返交通。规划器依次检查首批和扩展批候选，按实际方向缓存站点和酒店接驳，每次规划限制在 36 次工具调用内；结果最多展示 3 个有明显取舍差异的方案。完整费用未知时保留已知小计、供应商参考价和待核实原因。航班在相关偏好下查询飞常准准点率或舱位舒适度，缺少准点数据时使用到会余量。高德驾车路线为查询时估算；无车费时保留未知。飞猪参考展示价可以用于筛选，但仍需核对逐晚含税价格。
+
+选择方案后可确认采用。真实确认会先复查交通和酒店，确认提交与复查使用独立检查点。点击「复查并查看预订入口」再次检查所选版本，并区分普通入口和已验证候选深链。目前真实来源只验证了铁路 12306 普通入口和飞猪普通入口，机票没有可用深链。酒店降价重排仅刷新受影响的酒店及接驳，锁定车票原样保留。失败时仍显示原版本与原确认状态。
+
+酒店参考价方案语义调整回归：**68 passed、4 skipped、32 subtests passed**；新增验证推荐方案保存／确认不调用酒店验价、未知总价保留、成本与时间排序、缺路线／交通费用及已知超预算仍不放行。4 项真实数据库测试仍因未配置专用连接跳过；P0 11/11 场景及边界通过。本轮未调用真实供应商接口，未修改 TODO。
 
 ## 后续架构与存储
 

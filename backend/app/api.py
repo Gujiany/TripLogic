@@ -13,7 +13,7 @@ import anyio
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from sse_starlette.sse import EventSourceResponse
 
-from .schemas import (CreateTrip, ErrorDetail, ErrorResponse, Identifier,
+from .schemas import (BookingOptions, BookingRequest, CreateTrip, ErrorDetail, ErrorResponse, Identifier,
                       Preferences, PreferenceView, ProgressEvent, TripCommand,
                       TripView)
 
@@ -46,6 +46,7 @@ class TripService(Protocol):
     """
     async def create_trip(self, user_id: str, body: CreateTrip) -> TripView: ...
     async def get_trip(self, user_id: str, trip_id: str) -> TripView: ...
+    async def get_booking_options(self, user_id: str, trip_id: str, expected_version_id: str) -> BookingOptions: ...
     async def prepare_command(self, user_id: str, trip_id: str,
                               command: TripCommand) -> CommandExecution: ...
     async def get_preferences(self, user_id: str, scope: str) -> PreferenceView: ...
@@ -80,6 +81,11 @@ async def create_trip(body: CreateTrip, user_id: User, service: Service):
 @router.get("/trips/{trip_id}", response_model=TripView)
 async def get_trip(trip_id: Identifier, user_id: User, service: Service):
     return await service.get_trip(user_id, trip_id)
+
+
+@router.post("/trips/{trip_id}/booking-options", response_model=BookingOptions)
+async def booking_options(trip_id: Identifier, request: BookingRequest, user_id: User, service: Service):
+    return await service.get_booking_options(user_id, trip_id, request.expected_version_id)
 
 
 @router.post("/trips/{trip_id}/commands", response_class=EventSourceResponse,

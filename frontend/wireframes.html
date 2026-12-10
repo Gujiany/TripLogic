@@ -1,28 +1,19 @@
 <!doctype html>
 <html lang="zh-CN">
 <meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>TripLogic · P0 三屏草图</title>
+<title>TripLogic · 差旅交互草图</title>
 <style>
 *{box-sizing:border-box}body{margin:0;background:#eee;color:#222;font:15px/1.6 system-ui,"Microsoft YaHei",sans-serif}main{max-width:1160px;margin:32px auto;padding:0 20px}h1{font-size:26px}h2{margin-top:0;font-size:22px}h3{font-size:17px}section{border:2px solid #555;background:white;margin:28px 0;padding:28px}.row{display:flex;gap:20px}.row>*{flex:1;min-width:0}fieldset{border:1px solid #999;margin:18px 0;padding:16px}label{display:inline-block;margin:5px 14px 5px 0}button,select,input,textarea{font:inherit}button{padding:7px 16px;border:1px solid #444;background:#fafafa;margin:6px 8px 6px 0;cursor:pointer}button.primary{background:#333;color:white}input[type=text],textarea{width:100%;padding:10px;border:1px solid #888}textarea{height:110px}.hint{color:#666;font-size:13px}.notice{border-left:4px solid #555;background:#f4f4f4;padding:12px 16px;margin:16px 0}.card{border:1px solid #777;padding:18px}table{width:100%;border-collapse:collapse}th,td{text-align:left;vertical-align:top;padding:9px;border-bottom:1px solid #ccc}summary{cursor:pointer;font-weight:600;padding:12px 0}.unknown{border:1px dashed #888;padding:10px}a{color:#222}output{display:block;padding:8px}.actions{border-top:1px solid #aaa;margin-top:20px;padding-top:15px}.tag{border:1px solid #888;padding:1px 7px;font-size:12px}.screen-title{display:flex;justify-content:space-between;align-items:center}.screen-title span{font-size:13px;color:#777}@media(max-width:760px){.row{display:block}.card{margin-bottom:14px}section{padding:18px}table{font-size:13px}}
 </style>
 <main>
-<h1>TripLogic / P0 字段与交互草图</h1>
-<p>三张线框稿 · 字段与状态评审用 · 全部示例为合成数据，不支持真实查询或预订。</p>
-<nav><a href="#preferences">01 首次偏好</a>　/　<a href="#task">02 任务输入</a>　/　<a href="#comparison">03 比较与详情</a></nav>
-<section id="preferences">
-<div class="screen-title"><h2>01 / 让以后的建议更适合你</h2><span>可以跳过 · 不收集家庭详细地址</span></div>
-<p>所有选项默认未选择。跳过表示未知，“无偏好”表示你明确不限。本次行程随时可以例外。</p>
-<fieldset><legend>交通偏好</legend><label><input type="radio" name="transport"> 高铁优先</label><label><input type="radio" name="transport"> 飞机优先</label><label><input type="radio" name="transport"> 无偏好</label></fieldset>
-<fieldset><legend>出发时段</legend><label><input type="radio" name="time"> 尽量避免早出发</label><label><input type="radio" name="time"> 白天优先</label><label><input type="radio" name="time"> 无偏好</label></fieldset>
-<fieldset><legend>方案取舍</legend><label><input type="radio" name="priority"> 费用优先</label><label><input type="radio" name="priority"> 门到门耗时优先</label><label><input type="radio" name="priority"> 工作通勤短优先</label><label><input type="radio" name="priority"> 无偏好</label></fieldset>
-<label for="brand">酒店品牌（可选）</label><input id="brand" type="text" placeholder="例如：汉庭；留空表示未知">
-<div class="actions"><button class="primary" onclick="note('pref-status','草图：保存已选择的长期偏好，未选择字段仍为未知。');location.hash='task'">保存并继续</button><button onclick="note('pref-status','草图：跳过偏好，全部保留未知。');location.hash='task'">跳过</button><output id="pref-status" aria-live="polite"></output></div>
-<p class="hint">交互定义：偏好归属长期记录；没有明确选择时不保存推断值。后续入口支持查看、修改、删除。</p>
-</section>
+<h1>TripLogic / 字段与交互草图</h1>
+<p>字段与状态评审用 · 全部示例为合成数据。</p>
+<nav><a href="#task">任务输入与补齐</a>　/　<a href="#comparison">比较与详情</a></nav>
 <section id="task">
-<div class="screen-title"><h2>02 / 用自己的话说明这次出差</h2><span>先表达 → 补充 → 确认</span></div>
+<div class="screen-title"><h2>用自己的话说明这次出差</h2><span>先表达 → 补充 → 确认</span></div>
 <label for="request">本次需求</label><textarea id="request">12月10日从上海人民广场去杭州开会，当天5点后出发，23点前回人民广场，预算1000元。这次想坐高铁。</textarea>
 <button onclick="note('task-status','草图：保存原话与已知字段，暂停等待工作地址及起止时间。')">整理需求（草图演示）</button>
+<fieldset><legend>这趟最看重什么？（可跳过）</legend><label><input type="radio" name="priority"> 尽量舒适</label><label><input type="radio" name="priority"> 门到门更快</label><label><input type="radio" name="priority"> 到会更稳妥</label><label><input type="radio" name="priority"> 尽量省钱</label><label><input type="radio" name="priority"> 不限</label></fieldset>
 <div class="row"><div>
 <h3>已识别，待你确认</h3><table><tr><th>字段</th><th>当前值</th></tr><tr><td>出发 / 返回</td><td>上海人民广场地铁站</td></tr><tr><td>允许出发 / 最晚返回</td><td>2026-12-10 05:00 / 23:00</td></tr><tr><td>预算</td><td>¥1,000　<label><input type="checkbox"> 明确为硬上限</label></td></tr><tr><td>政策</td><td><select aria-label="政策"><option>未知，请补充</option><option>明确无适用政策</option><option>提供政策文件或标准</option></select></td></tr><tr><td>本次偏好</td><td>高铁优先（不覆盖长期偏好）</td></tr></table>
 </div><div><h3>需要补充后继续</h3><div class="unknown"><label for="address">杭州的工作地址</label><input id="address" type="text" placeholder="具体地址或可定位的办公地点"><label for="worktime">工作起止时间</label><input id="worktime" type="text" placeholder="例如：12月10日10点至17点"><p class="hint">也可以在对话中补充：“地点是……，10点开会、17点结束。”先前内容会保留。</p></div>

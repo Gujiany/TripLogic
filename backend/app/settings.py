@@ -20,8 +20,11 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "TripLogic"
-    # P1 只支持固定合成候选；拒绝误配为 live，不能用配置伪装真实数据。
-    candidate_mode: Literal["synthetic"] = "synthetic"
+    candidate_mode: Literal["synthetic", "live"] = "synthetic"
+    hotel_provider: Literal["synthetic", "flyai"] = "synthetic"
+    variflight_api_key: SecretStr | None = Field(default=None, validation_alias="VARIFLIGHT_API_KEY")
+    amap_maps_api_key: SecretStr | None = Field(default=None, validation_alias="AMAP_MAPS_API_KEY")
+    flyai_api_key: SecretStr | None = Field(default=None, validation_alias="FLYAI_API_KEY")
     database_url: SecretStr | None = None
     model_enabled: bool = False
     model_base_url: HttpUrl | None = None
@@ -36,6 +39,14 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_integrations(self):
         # 此处只验证配置关系，不创建客户端、不探测网络，也不消费模型额度。
+        if self.hotel_provider == "flyai" and not (
+            self.flyai_api_key and self.flyai_api_key.get_secret_value().strip()
+        ):
+            raise ValueError("启用 FlyAI 须配置 FLYAI_API_KEY")
+        if self.candidate_mode == "live" and not (
+            self.model_enabled and self.variflight_api_key and self.amap_maps_api_key
+        ):
+            raise ValueError("真实候选需要启用模型并配置飞常准和高德 Key")
         if self.database_url is not None:
             value = self.database_url.get_secret_value()
             if not value.startswith(("postgresql://", "postgres://")):

@@ -126,8 +126,8 @@ class Repository:
                 raise _conflict()
             cursor = await conn.execute("SELECT payload FROM trip_versions WHERE version_id=%s", (version_id,))
             version = TripVersion.model_validate((await cursor.fetchone())["payload"])
-            if plan_id not in {p.id for p in version.result.plans} or version.snapshot.data_kind == "live":
-                raise _conflict("此方案不允许固定数据确认")
+            if plan_id not in {p.id for p in version.result.plans}:
+                raise _conflict("方案不属于当前版本")
             # 确认重试校验同一 command_id 的选择，避免被另一 plan 偷换。
             confirmations = trip["commands"].get("confirmations", {})
             prior = confirmations.get(command_id)

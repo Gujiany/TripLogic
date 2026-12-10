@@ -3,7 +3,7 @@
 P0 是业务规则依据；这里校验数据形状与局部不变量，门到门规划留给 planner。
 参考：https://docs.pydantic.dev/latest/concepts/validators/
 """
-from datetime import date, datetime, timedelta
+from datetime import date, datetime, timedelta, time
 from enum import Enum
 from typing import Annotated, Any, Literal
 
@@ -43,7 +43,8 @@ class Contract(BaseModel):
 
 class Preferences(Contract):
     transport: Literal["rail", "air", "any"] | None = None
-    ranking: Literal["cost", "time", "commute", "any"] | None = None
+    ranking: Literal["cost", "time", "commute", "comfort", "reliability", "any"] | None = None
+    stay: Literal["same_day", "overnight_allowed", "any"] | None = None
     hotel_brands: list[Text] = Field(default_factory=list)
     airline_brands: list[Text] = Field(default_factory=list)
 
@@ -105,6 +106,7 @@ class TripRequest(Contract):
     trip_overrides: Preferences = Field(default_factory=Preferences)
     buffers: Buffers = Field(default_factory=Buffers)
     hotel_cap_cents: Cents | None = None
+    reimbursement_cap_cents: Cents | None = None
     locked_ids: list[Identifier] = Field(default_factory=list)
     confirmed_fields: set[str] = Field(default_factory=set)
 
@@ -152,6 +154,19 @@ class TransportCandidate(Contract):
     seat_class: Text = Field(alias="class")
     price_cents: Cents | None
     unknown_costs: list[Text] = Field(default_factory=list)
+    number: str | None = None
+    fare_code: str | None = None
+    cabin_class: str | None = None
+    from_city: str | None = None
+    to_city: str | None = None
+    from_code: str | None = None
+    to_code: str | None = None
+    from_city_code: str | None = None
+    to_city_code: str | None = None
+    queried_at: BeijingTime | None = None
+    inventory: Literal["reported", "unknown"] = "unknown"
+    punctuality_pct: Annotated[float, Field(ge=0, le=100)] | None = None
+    comfort_score: Annotated[float, Field(ge=0)] | None = None
 
     @model_validator(mode="after")
     def check_times(self):
@@ -168,12 +183,31 @@ class HotelCandidate(Contract):
     checkout: date
     nightly_cents: dict[date, Cents | None]
     unknown_costs: list[Text] = Field(default_factory=list)
+    provider: Literal["synthetic", "flyai"] = "synthetic"
+    provider_id: Text | None = None
+    room_id: Text | None = None
+    quote_id: Text | None = None
+    name: Text | None = None
+    queried_at: BeijingTime | None = None
+    valid_until: BeijingTime | None = None
+    price_kind: Literal["fixed", "reference", "quoted", "unknown"] = "fixed"
+    reference_price_cents: Cents | None = None
+    stay_total_cents: Cents | None = None
+    tax_included: StrictBool | None = None
+    booking_url: Text | None = None
+    booking_kind: Literal["none", "entry", "candidate"] = "none"
+    recheck_status: Literal["not_checked", "unverified", "changed", "unavailable", "verified"] = "not_checked"
+    checkin_from: time | None = None
+    checkout_by: time | None = None
+    search_city: Text | None = None
 
     @model_validator(mode="after")
     def check_dates(self):
         if self.checkin >= self.checkout:
             raise ValueError("入住必须早于离店")
-        # 缺逐晚价格允许进入系统，后续须归为 data_unavailable，不能补零。
+        if self.valid_until and (not self.queried_at or self.valid_until < self.queried_at):
+            raise ValueError("酒店有效期不能早于查询时间")
+        # 缺逐晚价格不能补零；FlyAI 可保留参考价进入推荐流程。
         if any(not self.checkin <= night < self.checkout for night in self.nightly_cents):
             raise ValueError("逐晚价格日期不在入住区间内")
         return self
@@ -184,15 +218,24 @@ class RouteCandidate(Contract):
     cost_cents: Cents | None
     uses: Annotated[int, Field(strict=True, ge=1)]
     cost_kind: Literal["estimated", "quoted", "fixed"]
+    queried_at: BeijingTime | None = None
+
+
+class HotelRecheck(Contract):
+    hotel_id: Identifier
+    status: Literal["unverified", "changed", "unavailable", "verified"]
+    reasons: list[Text] = Field(default_factory=list)
+    checked_at: BeijingTime
 
 
 class CandidateSnapshot(Contract):
     snapshot_id: Identifier
-    data_kind: Literal["synthetic", "fixed", "live"]
+    data_kind: Literal["synthetic", "fixed", "live", "mixed"]
     source: Text
     queried_at: BeijingTime
     valid_until: BeijingTime | None = None
     complete: StrictBool
+    search_limited: StrictBool = False
     transport: list[TransportCandidate] = Field(default_factory=list)
     hotels: list[HotelCandidate] = Field(default_factory=list)
     routes: dict[str, RouteCandidate] = Field(default_factory=dict)
@@ -217,6 +260,9 @@ class Plan(Contract):
     arrival_home: BeijingTime
     door_minutes: Minutes
     commute_minutes: Minutes
+    warnings: list[Text] = Field(default_factory=list)
+    arrival_margin_minutes: Minutes | None = None
+    punctuality_pct: Annotated[float, Field(ge=0, le=100)] | None = None
 
     @model_validator(mode="after")
     def check_costs(self):
@@ -233,6 +279,7 @@ class PlanStatus(str, Enum):
     NEEDS_INPUT = "needs_input"
     INVALID_INPUT = "invalid_input"
     FEASIBLE = "feasible"
+    RECOMMENDED = "recommended"
     AWAITING_APPROVAL = "awaiting_approval"
     INFEASIBLE = "infeasible"
     DATA_UNAVAILABLE = "data_unavailable"
@@ -252,6 +299,9 @@ class PlanResult(Contract):
         if self.status == PlanStatus.FEASIBLE:
             if not self.plans or any(p.total_cents is None for p in self.plans):
                 raise ValueError("可行结果必须包含费用完整的方案")
+        elif self.status == PlanStatus.RECOMMENDED:
+            if not self.plans:
+                raise ValueError("推荐结果必须包含可选择方案")
         elif self.plans:
             raise ValueError("非可行结果不能包含可行方案")
         return self
@@ -273,11 +323,29 @@ class TripVersion(Contract):
 
     @model_validator(mode="after")
     def check_selection(self):
-        if self.result.status != PlanStatus.FEASIBLE:
-            raise ValueError("只有可行方案才能提交为行程版本")
+        if self.result.status not in (PlanStatus.FEASIBLE, PlanStatus.RECOMMENDED):
+            raise ValueError("只有可行或推荐方案才能提交为行程版本")
         if self.selected_plan_id not in {plan.id for plan in self.result.plans}:
             raise ValueError("选中的方案不属于此版本")
         return self
+
+
+class BookingCheck(Contract):
+    candidate_id: Identifier
+    label: Text
+    status: Literal["unverified", "changed", "unavailable", "verified"]
+    booking_url: Text | None = None
+    booking_kind: Literal["none", "entry", "candidate"] = "none"
+
+
+class BookingOptions(Contract):
+    version_id: Identifier
+    plan_id: Identifier
+    items: list[BookingCheck]
+
+
+class BookingRequest(Contract):
+    expected_version_id: Identifier
 
 
 class CommandType(str, Enum):
@@ -289,6 +357,28 @@ class CommandType(str, Enum):
     RESUME = "resume"
 
 
+class QuestionDraft(Contract):
+    kind: Literal["priority", "reimbursement", "stay"]
+    prompt: Annotated[str, Field(max_length=160), AfterValidator(_nonblank)]
+
+
+class QuestionOption(Contract):
+    id: Identifier
+    label: Text
+    requires_amount: bool = False
+
+
+class TripQuestion(QuestionDraft):
+    id: Identifier
+    optional: bool
+    options: list[QuestionOption]
+
+
+class QuestionAnswer(Contract):
+    option_id: Identifier
+    amount_cents: Cents | None = None
+
+
 class TripCommand(Contract):
     # command_id 是客户端重试幂等键；run_id 由服务为执行分配，两者不混用。
     command_id: Identifier
@@ -297,6 +387,7 @@ class TripCommand(Contract):
     request_patch: TripRequest | None = None
     expected_version_id: Identifier | None = None
     plan_id: Identifier | None = None
+    answers: dict[Identifier, QuestionAnswer] = Field(default_factory=dict)
 
     @field_serializer("request_patch")
     def serialize_request_patch(self, value: TripRequest | None):
@@ -323,6 +414,8 @@ class TripCommand(Contract):
             raise ValueError("此命令不接受 request_patch")
         if kind != CommandType.CONFIRM and self.plan_id is not None:
             raise ValueError("只有 confirm 命令接受 plan_id")
+        if kind != CommandType.ACCEPT_INPUT and self.answers:
+            raise ValueError("只有 accept_input 命令接受选择题答案")
         return self
 
 
@@ -337,7 +430,10 @@ class TripView(Contract):
     status: Literal["created", "running", "needs_input", "needs_review", "ready", "failed"]
     request: TripRequest
     current_version: TripVersion | None = None
+    latest_result: PlanResult | None = None
     missing: list[Text] = Field(default_factory=list)
+    questions: list[TripQuestion] = Field(default_factory=list)
+    clarifications: list[Text] = Field(default_factory=list)
 
 
 class PreferenceView(Contract):

@@ -5,10 +5,11 @@ P2 替换此入口时应提供真实来源/时效，不能将 synthetic 改标�
 """
 import json
 from copy import deepcopy
-from datetime import date
+from datetime import date, timedelta
 from pathlib import Path
 
 from .schemas import CandidateSnapshot, TripRequest, TripVersion
+from .providers import HotelProviderError
 
 FIXTURE_PATH = Path(__file__).resolve().parents[1] / "evals/p0/fixtures.json"
 # 固定快照只适用于这两个已验收的地点和工作日范围；不按城市名称猜通勤。
@@ -67,3 +68,52 @@ def select_affected_candidates(previous: TripVersion, fresh: CandidateSnapshot,
             new_items[item_id] = old_items[item_id].model_copy(deep=True)
         setattr(result, table, list(new_items.values()))
     return result
+
+
+def plan_refresh(request: TripRequest, previous: TripVersion | None, changed_fields: set[str]):
+    """网络调用前决定交通是否可复用；未知变更采取重新加载，不猜测影响。"""
+    hotel_only = {"hotel_cap_cents", "policy", "preferences", "trip_overrides", "locked_ids"}
+    return previous is not None and changed_fields <= hotel_only
+
+
+async def load_snapshot(request, *, previous=None, changed_fields=None, hotel_provider=None,
+                        snapshot_loader=match_snapshot):
+    reuse = plan_refresh(request, previous, set(changed_fields or []))
+    snapshot = previous.snapshot.model_copy(deep=True) if reuse else snapshot_loader(request)
+    if hotel_provider is None:
+        return select_affected_candidates(previous, snapshot, set(changed_fields or []), request.locked_ids) if previous else snapshot
+    # 住宿日期依据实际到达日；对不同交通组合的同一住宿区间只搜一次。
+    checkout = request.work_slots[-1].end.date()
+    intervals = sorted({(t.arrive + timedelta(minutes=getattr(request.buffers, t.mode + "_exit"))).date()
+                        for t in snapshot.transport if t.direction == "outbound"})
+    intervals = [day for day in intervals if day < checkout]
+    hotels = []
+    caps = [x for x in (request.hotel_cap_cents, request.policy.hotel_cap_cents) if x is not None]
+    selected = None
+    if previous:
+        selected_plan = next(p for p in previous.result.plans if p.id == previous.selected_plan_id)
+        selected = next((h for h in previous.snapshot.hotels if h.id == selected_plan.hotel_id), None)
+    locked_hotel = selected if selected and selected.id in request.locked_ids else None
+    if previous:
+        allowed = set(selected_plan.transport_ids) | ({selected_plan.hotel_id} if selected_plan.hotel_id else set())
+        if not set(request.locked_ids) <= allowed:
+            raise CandidateUnavailable("锁定项不属于当前选中的方案")
+    try:
+        if locked_hotel:
+            hotels = [locked_hotel.model_copy(deep=True)]
+        else:
+            for checkin in intervals:
+                hotels.extend(await hotel_provider.search_hotels(city=request.destination,
+                    checkin=checkin, checkout=checkout, max_price_cents=min(caps) if caps else None))
+    except HotelProviderError as exc:
+        raise CandidateUnavailable(str(exc)) from None
+    old_hotels = {h.id: h for h in snapshot.hotels}
+    snapshot.hotels = hotels
+    if any(h.provider == "flyai" for h in hotels) or intervals:
+        snapshot.data_kind = "mixed"  # 交通／路线仍是原快照来源，不能宣称全链路 live。
+        snapshot.source = "fixture-v1 transport/routes + flyai hotels"
+        # 样本酒店的接驳不适用于真实酒店；待真实高德路线接入后按酒店 ID 关联。
+        if any(h.id not in old_hotels or h.address != old_hotels[h.id].address for h in hotels):
+            for key in ("station_hotel", "hotel_work"):
+                snapshot.routes.pop(key, None)
+    return select_affected_candidates(previous, snapshot, set(changed_fields or []), request.locked_ids) if previous else snapshot

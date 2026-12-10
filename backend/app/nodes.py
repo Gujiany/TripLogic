@@ -16,11 +16,15 @@ from langgraph.types import interrupt
 from pydantic import ValidationError
 
 from .api import ServiceError
-from .candidates import CandidateUnavailable, match_snapshot, select_affected_candidates
+from .candidates import CandidateUnavailable, match_snapshot, load_snapshot
 from .interpreter import Interpreter, explain_result, extract_command
+from .live_candidates import LiveCandidates
+from .mcp_tools import MCPSetupError
 from .planner import plan_trip
+from .react import ReActError
 from .schemas import (CandidateSnapshot, CommandType, PlanResult, PlanStatus, Preferences,
-                      TripCommand, TripRequest, TripVersion, TripView)
+                      QuestionDraft, QuestionOption, TripCommand, TripQuestion,
+                      TripRequest, TripVersion, TripView)
 
 if TYPE_CHECKING:
     from .workflow import TripState
@@ -45,6 +49,31 @@ class WorkflowContext:
     repository: TripRepository
     interpreter: Interpreter | None = None
     snapshot_loader: Callable[[TripRequest], CandidateSnapshot] = match_snapshot
+    hotel_provider: object | None = None
+    live_candidates: LiveCandidates | None = None
+
+
+QUESTION_OPTIONS = {
+    "priority": {"comfort": "尽量舒适", "time": "门到门更快", "reliability": "到会更稳妥",
+                 "cost": "尽量省钱", "any": "不限"},
+    "reimbursement": {"cap": "有明确上限，填写金额", "unknown": "暂不清楚"},
+    "stay": {"same_day": "当天往返", "overnight_allowed": "可以提前一晚", "any": "由方案决定"},
+}
+
+
+def _trip_questions(drafts: list[QuestionDraft], request: TripRequest, run_id: str) -> list[dict]:
+    known = {"priority": request.trip_overrides.ranking is not None,
+             "reimbursement": request.reimbursement_cap_cents is not None,
+             "stay": request.trip_overrides.stay is not None}
+    relevant = [draft for draft in drafts if not known[draft.kind]]
+    if not relevant and not known["priority"]:
+        relevant.append(QuestionDraft(kind="priority", prompt="这趟出差最看重什么？"))
+    return [TripQuestion(id=f"{run_id}:{draft.kind}", kind=draft.kind, prompt=draft.prompt,
+                         optional=draft.kind != "reimbursement",
+                         options=[QuestionOption(id=key, label=label,
+                                                 requires_amount=(key == "cap"))
+                                  for key, label in QUESTION_OPTIONS[draft.kind].items()]).model_dump(mode="json")
+            for draft in relevant]
 
 
 def _patch_request(request: TripRequest, patch: TripRequest, *, accepted: bool) -> TripRequest:
@@ -80,8 +109,9 @@ async def load_context(state: TripState, runtime: Runtime[WorkflowContext]) -> d
     return {"request": request.model_dump(mode="json"), "pending_request": None,
             "previous_version": previous.model_dump(mode="json") if previous else None,
             "current_version": previous.model_dump(mode="json") if previous else None,
-            "snapshot": None, "result": None, "changed_fields": [],
-            "requires_review": False, "clarifications": [], "status": "running"}
+            "snapshot": None, "result": None, "booking_options": None, "changed_fields": [],
+            "requires_review": False, "clarifications": [], "questions": [],
+            "accepted_input_id": None, "status": "running"}
 
 
 async def interpret_command(state: TripState, runtime: Runtime[WorkflowContext]) -> dict:
@@ -94,6 +124,7 @@ async def interpret_command(state: TripState, runtime: Runtime[WorkflowContext])
         raise ServiceError(409, "nothing_to_resume", "请通过检查点恢复入口继续任务")
     patch = command.request_patch
     review, clarifications = False, []
+    questions = []
     if command.message:
         if runtime.context.interpreter is None:
             raise ServiceError(503, "model_not_configured", "自然语言抽取服务尚未配置")
@@ -115,9 +146,42 @@ async def interpret_command(state: TripState, runtime: Runtime[WorkflowContext])
         raise ServiceError(409, "modify_command_required", "修改已有行程请使用 modify 并指定版本")
     if patch:
         request = _patch_request(request, patch, accepted=not review)
+    if command.type == CommandType.MESSAGE and not state.get("previous_version"):
+        questions = _trip_questions(extracted.questions, request, state["run_id"])
     return {"operation": "plan", "pending_request": request.model_dump(mode="json"),
-            "requires_review": review, "clarifications": clarifications,
+            "requires_review": review, "clarifications": clarifications, "questions": questions,
             "changed_fields": sorted(changed)}
+
+
+def apply_review_answer(pending: dict, answer: TripCommand) -> tuple[TripRequest, set[str]]:
+    if answer.type != CommandType.ACCEPT_INPUT:
+        raise ServiceError(422, "accept_input_required", "请核对需求后提交 accept_input")
+    questions = {q["id"]: TripQuestion.model_validate(q) for q in pending.get("questions", [])}
+    if answer.answers.keys() - questions.keys():
+        raise ServiceError(422, "unknown_question", "答案中包含当前待答批次之外的题目")
+    patch = answer.request_patch.model_dump(mode="json", exclude_unset=True)
+    for question_id, question in questions.items():
+        selection = answer.answers.get(question_id)
+        if selection is None:
+            if not question.optional:
+                raise ServiceError(422, "answer_required", "请选择报销标准或暂不清楚")
+            continue
+        option = next((item for item in question.options if item.id == selection.option_id), None)
+        if option is None:
+            raise ServiceError(422, "unknown_option", "所选答案不属于该题的选项")
+        if option.requires_amount != (selection.amount_cents is not None):
+            raise ServiceError(422, "invalid_answer_amount", "请仅在选择明确报销上限时填写金额")
+        if question.kind == "reimbursement":
+            patch["reimbursement_cap_cents"] = selection.amount_cents
+        else:
+            field = "ranking" if question.kind == "priority" else "stay"
+            patch.setdefault("trip_overrides", {})[field] = option.id
+    try:
+        updated = _patch_request(TripRequest.model_validate(pending["request"]),
+                                 TripRequest.model_validate(patch), accepted=True)
+    except ValidationError:
+        raise ServiceError(422, "invalid_input_patch", "补充的行程字段与当前需求不一致") from None
+    return updated, set(patch) - {"confirmed_fields"}
 
 
 def review_request(state: TripState) -> dict:
@@ -127,38 +191,47 @@ def review_request(state: TripState) -> dict:
                 "latest_return", "work_slots", "budget_cents", "budget_hard", "buffers"}
     missing = request.missing_fields()
     needs_review = bool(state["requires_review"] or missing or required - request.confirmed_fields
-                        or state.get("clarifications"))
+                        or state.get("clarifications") or state.get("questions"))
     if not needs_review:
         return {"request": request.model_dump(mode="json"), "status": "running"}
     # 每次节点执行只有一个 interrupt；不足信息通过图的条件边返回本节点，
     # 不在节点内建立依赖动态顺序的 interrupt 循环，也不 catch 中断异常。
-    answer = interrupt({"status": "needs_input" if missing else "needs_review",
-                        "request": request.model_dump(mode="json"), "missing": missing,
-                        "unconfirmed": sorted(required-request.confirmed_fields),
-                        "clarifications": state.get("clarifications", [])},
-                       response_schema=TripCommand)
-    answer = TripCommand.model_validate(answer)
-    if answer.type != CommandType.ACCEPT_INPUT:
-        raise ServiceError(422, "accept_input_required", "请核对需求后提交 accept_input")
-    updated = _patch_request(request, answer.request_patch, accepted=True)
+    pending = {"status": "needs_input" if missing else "needs_review",
+               "request": request.model_dump(mode="json"), "missing": missing,
+               "unconfirmed": sorted(required-request.confirmed_fields),
+               "clarifications": state.get("clarifications", []),
+               "questions": state.get("questions", [])}
+    answer = TripCommand.model_validate(interrupt(pending, response_schema=TripCommand))
+    updated, changed = apply_review_answer(pending, answer)
     # 接受当前展示的非空字段；null 预算须显式提交或声明确认，不默认不限。
     present = {name for name in required if getattr(updated, name) is not None}
     updated.confirmed_fields |= present
     remaining = updated.missing_fields()
     return {"pending_request": updated.model_dump(mode="json"),
             "request": updated.model_dump(mode="json"), "requires_review": False,
-            "clarifications": [], "status": "needs_input" if remaining else "running",
-            "changed_fields": sorted(set(state["changed_fields"]) |
-                                     (answer.request_patch.model_fields_set-{"confirmed_fields"}))}
+            "clarifications": [], "questions": [], "accepted_input_id": answer.command_id,
+            "status": "needs_input" if remaining else "running",
+            "changed_fields": sorted(set(state["changed_fields"]) | changed)}
 
 
-def load_candidates(state: TripState, runtime: Runtime[WorkflowContext]) -> dict:
+async def load_candidates(state: TripState, runtime: Runtime[WorkflowContext]) -> dict:
     request = TripRequest.model_validate(state["request"])
+    previous = TripVersion.model_validate(state["previous_version"]) if state.get("previous_version") else None
+    if runtime.context.live_candidates is not None:
+        try:
+            snapshot, result = await runtime.context.live_candidates.search(
+                request, previous=previous, changed_fields=set(state["changed_fields"]),
+                now=datetime.fromisoformat(state["started_at"]))
+            return {"snapshot": snapshot.model_dump(mode="json"), "result": result.model_dump(mode="json")}
+        except (MCPSetupError, ReActError, ExceptionGroup, TimeoutError, ValidationError):
+            result = PlanResult(status=PlanStatus.DATA_UNAVAILABLE, conflicts=["live_query_failed"],
+                                explanation="本次真实查询未能完成，请稍后重试。")
+            return {"snapshot": None, "result": result.model_dump(mode="json")}
     try:
-        snapshot = runtime.context.snapshot_loader(request)
-        if state.get("previous_version"):
-            snapshot = select_affected_candidates(TripVersion.model_validate(state["previous_version"]),
-                snapshot, set(state["changed_fields"]), request.locked_ids)
+        snapshot = await load_snapshot(request,
+            previous=previous,
+            changed_fields=set(state["changed_fields"]), hotel_provider=runtime.context.hotel_provider,
+            snapshot_loader=runtime.context.snapshot_loader)
     except CandidateUnavailable as exc:
         result = PlanResult(status=PlanStatus.DATA_UNAVAILABLE, conflicts=[str(exc)])
         return {"result": result.model_dump(mode="json"), "snapshot": None}
@@ -178,7 +251,7 @@ def generate_plans(state: TripState) -> dict:
 
 async def save_result(state: TripState, runtime: Runtime[WorkflowContext]) -> dict:
     result = PlanResult.model_validate(state["result"])
-    if result.status != PlanStatus.FEASIBLE:
+    if result.status not in (PlanStatus.FEASIBLE, PlanStatus.RECOMMENDED):
         # 失败只在检查点留本次结果，绝不提交版本或撤销旧确认。
         return {"status": "failed"}
     previous = TripVersion.model_validate(state["previous_version"]) if state.get("previous_version") else None
@@ -195,6 +268,26 @@ async def save_result(state: TripState, runtime: Runtime[WorkflowContext]) -> di
     return {"current_version": saved.model_dump(mode="json"), "status": "ready"}
 
 
+async def review_confirmation(state: TripState, runtime: Runtime[WorkflowContext]) -> dict:
+    """Checkpoint supplier evidence before the separate idempotent confirmation write."""
+    command = TripCommand.model_validate(state["command"])
+    version = TripVersion.model_validate(state["previous_version"])
+    if command.plan_id not in {p.id for p in version.result.plans}:
+        raise ServiceError(409, "plan_not_in_version", "方案不属于当前版本")
+    if runtime.context.live_candidates is None:
+        raise ServiceError(409, "live_confirmation_not_supported", "真实候选须通过供应商复查")
+    try:
+        booking = await runtime.context.live_candidates.booking_options(
+            version, command.plan_id, datetime.fromisoformat(state["started_at"]))
+    except (MCPSetupError, ExceptionGroup, TimeoutError, ValidationError):
+        booking = None
+    if not booking or any(item.status in ("changed", "unavailable") for item in booking.items):
+        result = PlanResult(status=PlanStatus.DATA_UNAVAILABLE, conflicts=["booking_recheck_failed"],
+                            explanation="候选已变化或复查未完成，请重新查询后再确认。")
+        return {"status": "failed", "result": result.model_dump(mode="json")}
+    return {"booking_options": booking.model_dump(mode="json")}
+
+
 async def confirm_version(state: TripState, runtime: Runtime[WorkflowContext]) -> dict:
     command = TripCommand.model_validate(state["command"])
     previous = state.get("previous_version")
@@ -203,9 +296,8 @@ async def confirm_version(state: TripState, runtime: Runtime[WorkflowContext]) -
     version = TripVersion.model_validate(previous)
     if command.plan_id not in {p.id for p in version.result.plans}:
         raise ServiceError(409, "plan_not_in_version", "方案不属于当前版本")
-    # P1 只有固定候选，确认仅表示评审选择；live 数据必须等 P2 复查接入。
-    if version.snapshot.data_kind == "live":
-        raise ServiceError(409, "live_confirmation_not_supported", "真实候选尚未接入确认复查")
+    if version.snapshot.data_kind == "live" and not state.get("booking_options"):
+        raise ServiceError(409, "booking_recheck_required", "真实候选须通过供应商复查")
     saved = await runtime.context.repository.confirm_version(state["user_id"], state["trip_id"],
         command.expected_version_id, command.plan_id, command.command_id)
     return {"current_version": saved.model_dump(mode="json"), "status": "ready"}

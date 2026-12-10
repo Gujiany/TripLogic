@@ -7,6 +7,7 @@ import asyncio
 import hashlib
 import json
 from contextlib import AsyncExitStack, asynccontextmanager
+from datetime import datetime
 from uuid import uuid4
 
 import anyio
@@ -15,9 +16,12 @@ from langsmith import tracing_context
 from .api import CommandExecution, ServiceError
 from .db import close_pool, create_checkpointer, open_pool
 from .interpreter import Interpreter, create_model_client
-from .nodes import WorkflowContext
+from .live_candidates import LiveCandidates
+from .mcp_tools import MCPSetupError
+from .nodes import WorkflowContext, apply_review_answer
+from .providers import BEIJING
 from .repository import Repository
-from .schemas import CommandType, PreferenceView, ProgressEvent, TripRequest
+from .schemas import CommandType, PlanResult, PreferenceView, ProgressEvent, TripQuestion, TripRequest
 from .tracing import build_trace_metadata, configure_tracing
 from .workflow import build_graph, resume_trip, start_trip
 
@@ -28,6 +32,8 @@ def to_sse_event(event: ProgressEvent) -> dict:
 
 def _digest(command):
     data = command.model_dump(mode="json")
+    if not data["answers"]:
+        del data["answers"]  # 兼容已写入的命令收据。
     if data.get("request_patch") and data["request_patch"].get("confirmed_fields"):
         data["request_patch"]["confirmed_fields"].sort()
     return hashlib.sha256(json.dumps(data, sort_keys=True, ensure_ascii=False).encode()).hexdigest()
@@ -49,6 +55,11 @@ async def _validate_new_command(service, view, command, checkpoint):
     if command.type == CommandType.CONFIRM and (view.current_version is None or
             command.plan_id not in {p.id for p in view.current_version.result.plans}):
         raise ServiceError(409, "plan_not_in_version", "方案不属于当前版本")
+    if command.type == CommandType.ACCEPT_INPUT:
+        pending = next((item.value for task in checkpoint.tasks for item in task.interrupts), None)
+        if pending is None:
+            raise ServiceError(409, "not_waiting_for_input", "当前没有待提交的行程信息")
+        apply_review_answer(pending, command)
     if command.type == CommandType.RESUME:
         # 存在历史 checkpoint 不等于有待恢复执行。唯一的完成态例外是：
         # 图已结束，但断连发生在终态收据提交前，此时只补全收据，不重新入图。
@@ -80,12 +91,32 @@ class EventService:
                     view.status = pending["status"]
                     view.request = TripRequest.model_validate(pending["request"])
                     view.missing = pending["missing"]
+                    view.questions = [TripQuestion.model_validate(q) for q in pending.get("questions", [])]
+                    view.clarifications = pending.get("clarifications", [])
                     return view
             if checkpoint.next:
                 view.status = "failed" if any(task.error for task in checkpoint.tasks) else "running"
             elif checkpoint.values.get("status") == "failed":
                 view.status = "failed"
+                if checkpoint.values.get("result"):
+                    view.latest_result = PlanResult.model_validate(checkpoint.values["result"])
         return view
+
+    async def get_booking_options(self, user_id, trip_id, expected_version_id):
+        async with self.repository.command_lock(user_id, trip_id):
+            view = await self.repository.load_trip(user_id, trip_id)
+            version = view.current_version
+            if not version or version.version_id != expected_version_id:
+                raise ServiceError(409, "version_conflict", "行程版本已更新")
+            if not version.confirmed:
+                raise ServiceError(409, "confirmation_required", "请先确认当前方案")
+            if version.snapshot.data_kind != "live" or self.context.live_candidates is None:
+                raise ServiceError(409, "booking_not_available", "当前方案暂无真实预订入口")
+            try:
+                return await self.context.live_candidates.booking_options(version, version.selected_plan_id,
+                                                                          datetime.now(BEIJING))
+            except (MCPSetupError, ExceptionGroup, TimeoutError):
+                raise ServiceError(503, "booking_recheck_failed", "供应商复查未完成，请稍后重试") from None
 
     async def get_preferences(self, user_id, scope):
         return PreferenceView(user_id=user_id, scope=scope,
@@ -144,8 +175,9 @@ async def stream_command(service: EventService, user_id, view, command, run_id):
                     updates = None
                 elif advanced or command.type in (CommandType.RESUME, CommandType.ACCEPT_INPUT) and checkpoint.next:
                     interrupted = any(task.interrupts for task in checkpoint.tasks)
-                    if advanced and interrupted and command.type not in (CommandType.ACCEPT_INPUT,):
-                        updates = None  # 重试原始生成命令，只重新展示暂停问题。
+                    if advanced and interrupted and (command.type != CommandType.ACCEPT_INPUT or
+                            checkpoint.values.get("accepted_input_id") == command.command_id):
+                        updates = None  # 该命令已推进至下一次暂停，只重放待答状态。
                     else:
                         updates = await resume_trip(graph, service.context, user_id=user_id,
                             trip_id=view.trip_id, thread_id=view.thread_id,
@@ -171,7 +203,9 @@ async def stream_command(service: EventService, user_id, view, command, run_id):
                     version = final.values.get("current_version")
                     version_id = version["version_id"] if version else None
                     terminal = event("result", "save_result", final.values.get("status", "failed"),
-                        {"result": final.values.get("result"), "current_version": version}, version_id)
+                        {"result": final.values.get("result"), "current_version": version,
+                         **({"booking_options": final.values["booking_options"]}
+                            if final.values.get("booking_options") else {})}, version_id)
                     await asyncio.to_thread(service.tracing.record,
                         build_trace_metadata(run_id=receipt["run_id"], trip_id=view.trip_id,
                             thread_id=view.thread_id, version_id=version_id), node="terminal", status=terminal.status)
@@ -223,6 +257,11 @@ async def create_service(settings):
                 client = await resources.enter_async_context(create_model_client(settings))
                 interpreter = Interpreter(client, settings)
             context = WorkflowContext(repo, interpreter)
+            if settings.candidate_mode == "live":
+                context.live_candidates = LiveCandidates(settings, client)
+            elif settings.hotel_provider == "flyai":
+                from .providers import open_flyai
+                context.hotel_provider = await resources.enter_async_context(open_flyai(settings))
             yield EventService(repo, build_graph(create_checkpointer(pool)), context, tracing)
     finally:
         await close_pool(pool)

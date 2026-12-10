@@ -1,0 +1,32 @@
+:root { font: 16px/1.55 system-ui, "Microsoft YaHei", sans-serif; background: #f2f5f4; color: #182b25; }
+* { box-sizing: border-box; }
+body { margin: 0; }
+main { max-width: 810px; margin: 0 auto; padding: 24px 20px 48px; }
+header { display: flex; justify-content: space-between; align-items: center; margin-bottom: 18px; }
+header strong { font-size: 1.12rem; }
+.panel { background: white; border: 1px solid #d9e3dd; border-radius: 18px; padding: clamp(20px, 5vw, 42px); }
+h1 { font-size: clamp(1.65rem, 5vw, 2.3rem); margin: 0 0 18px; letter-spacing: -.03em; }
+h2 { font-size: 1.15rem; margin: 0 0 12px; }
+button, input, select, textarea { font: inherit; }
+input, select, textarea { color: inherit; accent-color: #17654b; }
+textarea, input:not([type=radio]), select { width: 100%; padding: .6rem .75rem; border: 1px solid #b9c9bf; border-radius: 8px; background: #fff; }
+textarea { min-height: 105px; resize: vertical; margin-bottom: 12px; }
+button { cursor: pointer; }
+button:disabled { cursor: default; opacity: .55; }
+.primary { background: #17654b; color: white; border: 0; border-radius: 8px; padding: .7rem 1.15rem; }
+.link { color: #17654b; background: none; border: 0; padding: .4rem 0; text-decoration: underline; text-underline-offset: 3px; }
+.refresh { display: block; margin-top: 14px; }
+.details { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+.details:empty { display: none; }
+.details div { background: #f2f5f4; border-radius: 8px; padding: 8px 11px; }
+dt, .muted, small { color: #52665c; font-size: .86rem; }
+dd { margin: 0; overflow-wrap: anywhere; }
+.question { border: 1px solid #d9e3dd; border-radius: 10px; margin: 14px 0; min-width: 0; }
+legend { padding: 0 5px; font-weight: 650; }
+legend small { margin-left: 8px; font-weight: normal; }
+.choice { display: inline-flex; gap: 5px; align-items: center; padding: 5px 12px 5px 0; }
+.fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 10px 16px; margin-top: 14px; }
+.field { display: grid; gap: 4px; min-width: 0; margin-bottom: 6px; }
+.error { color: #a02734; }
+.plans article { padding: 14px; }
+.plans form { margin-top: 18px; }

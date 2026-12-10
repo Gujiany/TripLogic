@@ -31,16 +31,20 @@ class TripState(TypedDict, total=False):
     current_version: dict | None
     snapshot: dict | None
     result: dict | None
+    booking_options: dict | None
     operation: str
     changed_fields: list[str]
     requires_review: bool
     clarifications: list[str]
+    questions: list[dict]
+    accepted_input_id: str | None
     status: str
 
 
 def route_next_step(state: TripState) -> str:
     if state.get("operation") == "confirm":
-        return "confirm_version"
+        previous = state.get("previous_version") or {}
+        return "review_confirmation" if previous.get("snapshot", {}).get("data_kind") == "live" else "confirm_version"
     return "review_request"
 
 
@@ -49,18 +53,20 @@ def build_graph(checkpointer: BaseCheckpointSaver):
         raise ValueError("需要显式提供 checkpointer，不能无检查点运行人工确认流程")
     graph = StateGraph(TripState, context_schema=nodes.WorkflowContext)
     for name in ("load_context", "interpret_command", "review_request", "load_candidates",
-                 "generate_plans", "save_result", "confirm_version"):
+                 "generate_plans", "save_result", "review_confirmation", "confirm_version"):
         graph.add_node(name, getattr(nodes, name))
     graph.add_edge(START, "load_context")
     graph.add_edge("load_context", "interpret_command")
     graph.add_conditional_edges("interpret_command", route_next_step,
-                               ["confirm_version", "review_request"])
+                               ["confirm_version", "review_confirmation", "review_request"])
     graph.add_conditional_edges("review_request", lambda state:
         "review_request" if state["status"] == "needs_input" else "load_candidates",
         ["review_request", "load_candidates"])
     graph.add_edge("load_candidates", "generate_plans")
     graph.add_edge("generate_plans", "save_result")
     graph.add_edge("save_result", END)
+    graph.add_conditional_edges("review_confirmation", lambda state:
+        END if state["status"] == "failed" else "confirm_version", [END, "confirm_version"])
     graph.add_edge("confirm_version", END)
     return graph.compile(checkpointer=checkpointer)
 
@@ -99,11 +105,14 @@ async def resume_trip(graph, context: nodes.WorkflowContext, *, user_id: str, tr
     _check_owner(checkpoint.values, user_id, trip_id, thread_id)
     if not checkpoint.next:
         raise ServiceError(409, "nothing_to_resume", "没有待恢复任务")
-    interrupted = any(task.interrupts for task in checkpoint.tasks)
+    pending = next((item.value for task in checkpoint.tasks for item in task.interrupts), None)
+    interrupted = pending is not None
     if interrupted and (answer is None or answer.type != CommandType.ACCEPT_INPUT):
         raise ServiceError(422, "accept_input_required", "人工暂停需要 accept_input 回答")
     if not interrupted and answer is not None:
         raise ServiceError(409, "not_waiting_for_input", "当前是失败重试，不能提交新的确认内容")
+    if interrupted:
+        nodes.apply_review_answer(pending, answer)
     payload = Command(resume=answer.model_dump(mode="json")) if interrupted else None
     if stream:
         return graph.astream(payload, config=config, context=context, stream_mode="updates")

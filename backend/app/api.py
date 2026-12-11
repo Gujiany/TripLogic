@@ -13,8 +13,8 @@ import anyio
 from fastapi import APIRouter, Depends, Header, Query, Request, Response
 from sse_starlette.sse import EventSourceResponse
 
-from .schemas import (BookingOptions, BookingRequest, CreateTrip, ErrorDetail, ErrorResponse, Identifier,
-                      Preferences, PreferenceView, ProgressEvent, TripCommand,
+from .schemas import (BookingOptions, BookingRequest, CreateTrip, ErrorDetail, ErrorResponse, Identifier, MapPlace,
+                      PlaceLookup, Preferences, PreferenceView, ProgressEvent, TripCommand,
                       TripView)
 
 logger = logging.getLogger(__name__)
@@ -46,6 +46,7 @@ class TripService(Protocol):
     """
     async def create_trip(self, user_id: str, body: CreateTrip) -> TripView: ...
     async def get_trip(self, user_id: str, trip_id: str) -> TripView: ...
+    async def search_places(self, user_id: str, trip_id: str, query: PlaceLookup) -> list[MapPlace]: ...
     async def get_booking_options(self, user_id: str, trip_id: str, expected_version_id: str) -> BookingOptions: ...
     async def prepare_command(self, user_id: str, trip_id: str,
                               command: TripCommand) -> CommandExecution: ...
@@ -86,6 +87,11 @@ async def get_trip(trip_id: Identifier, user_id: User, service: Service):
 @router.post("/trips/{trip_id}/booking-options", response_model=BookingOptions)
 async def booking_options(trip_id: Identifier, request: BookingRequest, user_id: User, service: Service):
     return await service.get_booking_options(user_id, trip_id, request.expected_version_id)
+
+
+@router.post("/trips/{trip_id}/places", response_model=list[MapPlace])
+async def search_places(trip_id: Identifier, query: PlaceLookup, user_id: User, service: Service):
+    return await service.search_places(user_id, trip_id, query)
 
 
 @router.post("/trips/{trip_id}/commands", response_class=EventSourceResponse,

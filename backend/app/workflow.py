@@ -36,6 +36,8 @@ class TripState(TypedDict, total=False):
     changed_fields: list[str]
     requires_review: bool
     clarifications: list[str]
+    suggested_fields: list[str]
+    relaxable_time_fields: list[str]
     questions: list[dict]
     accepted_input_id: str | None
     status: str
@@ -73,6 +75,14 @@ def build_graph(checkpointer: BaseCheckpointSaver):
     return graph.compile(checkpointer=checkpointer)
 
 
+def has_pending_work(checkpoint) -> bool:
+    # 断流可以发生在一个节点的写入落库之后、下一步 checkpoint 建立之前。
+    # 此时 LangGraph 的 next 为空，tasks 仍保留该步，恢复会继续推进已保存的写入。
+    return bool(checkpoint.next or (
+        checkpoint.tasks and checkpoint.values.get("status") not in ("ready", "failed")
+    ))
+
+
 async def start_trip(graph, context: nodes.WorkflowContext, *, user_id: str, trip_id: str,
                      thread_id: str, command: TripCommand, run_id: str | None = None, stream: bool = False):
     """新命令用普通输入字典，不能用 Command(update=...) 绕过图入口。"""
@@ -80,14 +90,14 @@ async def start_trip(graph, context: nodes.WorkflowContext, *, user_id: str, tri
     checkpoint = await graph.aget_state(config)
     if checkpoint.values:
         _check_owner(checkpoint.values, user_id, trip_id, thread_id)
-    if checkpoint.next:
+    if has_pending_work(checkpoint):
         raise ServiceError(409, "pending_execution", "已有待恢复任务，请先补齐或恢复")
     # 从服务端分配各自独立 ID，时间只分配一次并进入检查点，重放不改变版本内容。
     initial = TripState(user_id=user_id, trip_id=trip_id, thread_id=thread_id,
         run_id=run_id or str(uuid4()), started_at=datetime.now(timezone(timedelta(hours=8))).isoformat(),
         command=command.model_dump(mode="json"))
     if stream:
-        return graph.astream(initial, config=config, context=context, stream_mode="updates")
+        return graph.astream(initial, config=config, context=context, stream_mode=["updates", "custom"])
     return await graph.ainvoke(initial, config=config, context=context)
 
 
@@ -105,7 +115,7 @@ async def resume_trip(graph, context: nodes.WorkflowContext, *, user_id: str, tr
     config = {"configurable": {"thread_id": thread_id}}
     checkpoint = await graph.aget_state(config)
     _check_owner(checkpoint.values, user_id, trip_id, thread_id)
-    if not checkpoint.next:
+    if not has_pending_work(checkpoint):
         raise ServiceError(409, "nothing_to_resume", "没有待恢复任务")
     pending = next((item.value for task in checkpoint.tasks for item in task.interrupts), None)
     interrupted = pending is not None
@@ -117,5 +127,5 @@ async def resume_trip(graph, context: nodes.WorkflowContext, *, user_id: str, tr
         nodes.apply_review_answer(pending, answer)
     payload = Command(resume=answer.model_dump(mode="json")) if interrupted else None
     if stream:
-        return graph.astream(payload, config=config, context=context, stream_mode="updates")
+        return graph.astream(payload, config=config, context=context, stream_mode=["updates", "custom"])
     return await graph.ainvoke(payload, config=config, context=context)

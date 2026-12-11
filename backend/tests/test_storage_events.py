@@ -107,6 +107,7 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         await execution.events.__anext__()
         await execution.events.aclose()
         self.assertFalse(self.repo.locked)
+        self.assertEqual((await self.service.get_trip("u", "trip")).status, "running")
         resumed = await self.execute(command_id="g", type="generate")
         self.assertEqual(resumed[-2].status, "ready")
         self.assertEqual(len(self.repo.commits), 1)

@@ -21,9 +21,9 @@ from .mcp_tools import MCPSetupError
 from .nodes import WorkflowContext, apply_review_answer
 from .providers import BEIJING
 from .repository import Repository
-from .schemas import CommandType, PlanResult, PreferenceView, ProgressEvent, TripQuestion, TripRequest
+from .schemas import CommandType, MapPlace, PlaceLookup, PlanResult, PreferenceView, ProgressEvent, TripQuestion, TripRequest
 from .tracing import build_trace_metadata, configure_tracing
-from .workflow import build_graph, resume_trip, start_trip
+from .workflow import build_graph, has_pending_work, resume_trip, start_trip
 
 
 def to_sse_event(event: ProgressEvent) -> dict:
@@ -32,6 +32,8 @@ def to_sse_event(event: ProgressEvent) -> dict:
 
 def _digest(command):
     data = command.model_dump(mode="json")
+    if not data["allow_time_relaxation"]:
+        data.pop("allow_time_relaxation")
     if not data["answers"]:
         del data["answers"]  # 兼容已写入的命令收据。
     if data.get("request_patch") and data["request_patch"].get("confirmed_fields"):
@@ -48,9 +50,12 @@ async def _validate_new_command(service, view, command, checkpoint):
     if command.expected_version_id and (view.current_version is None or
             view.current_version.version_id != command.expected_version_id):
         raise ServiceError(409, "version_conflict", "行程版本已更新")
+    if command.type == CommandType.GENERATE and command.request_patch is not None and view.current_version:
+        raise ServiceError(409, "modify_command_required", "修改已有行程请使用 modify 并指定版本")
     if command.message and service.context.interpreter is None:
         raise ServiceError(503, "model_not_configured", "自然语言抽取尚未配置")
-    if checkpoint.next and command.type not in (CommandType.RESUME, CommandType.ACCEPT_INPUT):
+    pending_work = has_pending_work(checkpoint)
+    if pending_work and command.type not in (CommandType.RESUME, CommandType.ACCEPT_INPUT):
         raise ServiceError(409, "pending_execution", "已有暂停或失败任务，请先恢复")
     if command.type == CommandType.CONFIRM and (view.current_version is None or
             command.plan_id not in {p.id for p in view.current_version.result.plans}):
@@ -66,8 +71,8 @@ async def _validate_new_command(service, view, command, checkpoint):
         cp_id = checkpoint.config["configurable"].get("checkpoint_id") if checkpoint.config else None
         pending_receipt = (await service.repository.has_pending_commands(
                                view.user_id, view.trip_id, completed_checkpoint_id=cp_id)
-                           if not checkpoint.next else False)
-        if not checkpoint.values or (not checkpoint.next and not pending_receipt):
+                           if not pending_work else False)
+        if not checkpoint.values or (not pending_work and not pending_receipt):
             raise ServiceError(409, "nothing_to_resume", "没有待恢复任务")
         if any(task.interrupts for task in checkpoint.tasks):
             raise ServiceError(422, "accept_input_required", "待补信息须提交 accept_input")
@@ -93,14 +98,26 @@ class EventService:
                     view.missing = pending["missing"]
                     view.questions = [TripQuestion.model_validate(q) for q in pending.get("questions", [])]
                     view.clarifications = pending.get("clarifications", [])
+                    view.suggested_fields = pending.get("suggested_fields", [])
                     return view
-            if checkpoint.next:
+            if has_pending_work(checkpoint):
                 view.status = "failed" if any(task.error for task in checkpoint.tasks) else "running"
             elif checkpoint.values.get("status") == "failed":
                 view.status = "failed"
                 if checkpoint.values.get("result"):
                     view.latest_result = PlanResult.model_validate(checkpoint.values["result"])
+                    if checkpoint.values.get("request"):
+                        view.request = TripRequest.model_validate(checkpoint.values["request"])
         return view
+
+    async def search_places(self, user_id: str, trip_id: str, query: PlaceLookup) -> list[MapPlace]:
+        await self.repository.load_trip(user_id, trip_id)
+        if self.context.candidates is None:
+            raise ServiceError(503, "place_search_not_configured", "地点查询尚未启用。")
+        try:
+            return await self.context.candidates.search_places(query)
+        except (MCPSetupError, ExceptionGroup, TimeoutError):
+            raise ServiceError(503, "place_search_unavailable", "高德地点查询暂不可用，请稍后再查。") from None
 
     async def get_booking_options(self, user_id, trip_id, expected_version_id):
         async with self.repository.command_lock(user_id, trip_id):
@@ -171,9 +188,10 @@ async def stream_command(service: EventService, user_id, view, command, run_id):
             try:
                 # 原命令在上次执行中已经推进 checkpoint，则继续/重放该执行。
                 advanced = replay and cp_id != receipt["checkpoint_id"]
-                if (advanced or receipt.get("recovers")) and not checkpoint.next:
+                pending_work = has_pending_work(checkpoint)
+                if (advanced or receipt.get("recovers")) and not pending_work:
                     updates = None
-                elif advanced or command.type in (CommandType.RESUME, CommandType.ACCEPT_INPUT) and checkpoint.next:
+                elif advanced or command.type in (CommandType.RESUME, CommandType.ACCEPT_INPUT) and pending_work:
                     interrupted = any(task.interrupts for task in checkpoint.tasks)
                     if advanced and interrupted and (command.type != CommandType.ACCEPT_INPUT or
                             checkpoint.values.get("accepted_input_id") == command.command_id):
@@ -187,7 +205,13 @@ async def stream_command(service: EventService, user_id, view, command, run_id):
                         thread_id=view.thread_id, command=command, run_id=receipt["run_id"], stream=True)
                 if updates is not None:
                     async with _closing(updates):
-                        async for update in updates:
+                        async for mode, update in updates:
+                            if mode == "custom":
+                                if "reasoning_delta" in update:
+                                    yield event("reasoning", update["node"], "running", {"delta": update["reasoning_delta"]})
+                                else:
+                                    yield event("progress", update["node"], "running", {"stage": update["stage"]})
+                                continue
                             for name in update:
                                 if name == "__interrupt__":
                                     continue
@@ -221,7 +245,7 @@ async def stream_command(service: EventService, user_id, view, command, run_id):
                 await asyncio.to_thread(service.tracing.record, metadata, node=node, status="failed",
                                         error_type=type(exc).__name__)
                 # 未推进检查点的预检失败无需恢复，可作为终态存储。
-                if failed.config == checkpoint.config and not checkpoint.next:
+                if failed.config == checkpoint.config and not has_pending_work(checkpoint):
                     terminal = event("error", node, "failed", {"code": "command_failed"})
                     await repo.finish_command(user_id, view.trip_id, command.command_id, terminal.model_dump(mode="json"))
                 raise

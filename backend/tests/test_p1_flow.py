@@ -14,6 +14,7 @@ from unittest.mock import AsyncMock
 import httpx
 import pytest
 from langgraph.checkpoint.memory import InMemorySaver
+from openai.types.chat import ChatCompletionChunk
 
 from backend.app.events import EventService
 from backend.app.interpreter import Interpreter, create_model_client
@@ -24,7 +25,7 @@ from backend.app.settings import Settings
 from backend.app.tracing import Tracing
 from backend.app.workflow import build_graph
 from backend.evals.p0.runtime_fixtures import FixtureCandidates
-from test_business_workflow import DATA, completion, sample, previous_version
+from test_business_workflow import DATA, sample, previous_version
 from test_storage_events import ReceiptRepository
 
 
@@ -142,29 +143,61 @@ def choice_model_settings():
                     model_name="deepseek-flash", model_api_key="test-only-not-a-key")
 
 
+@asynccontextmanager
+async def streamed_completion(content):
+    async def chunks():
+        halfway = len(content) // 2
+        for delta, stop in (
+            ({"reasoning_content": "测试思考的第一段。"}, None),
+            ({"reasoning_content": "测试思考的第二段。"}, None),
+            ({"content": content[:halfway]}, None),
+            ({"content": content[halfway:]}, "stop"),
+        ):
+            yield ChatCompletionChunk.model_validate({
+                "id": "test", "object": "chat.completion.chunk", "created": 0, "model": "deepseek-flash",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": stop}],
+            })
+    yield chunks()
+
+
 def test_first_message_questions_restore_and_validate_before_candidate_loading(choice_model_settings):
     async def scenario():
         settings = choice_model_settings
         async with flow_client() as (client, repo, service), create_model_client(settings) as model:
             preferences_before = (await client.get("/preferences")).json()
-            draft = {"intent": "generate", "patch": {"work_address": None,
-                     "trip_overrides": {"stay": "same_day"}}, "questions": [
+            earliest = sample()[0].model_dump(mode="json")["earliest_departure"]
+            draft = {"intent": "generate", "patch": {"work_address": None, "earliest_departure": earliest,
+                     "trip_overrides": {"stay": "same_day"}},
+                     "suggested_fields": ["earliest_departure"], "questions": [
                 {"kind": "priority", "prompt": "这次去杭州最看重什么？"},
                 {"kind": "reimbursement", "prompt": "本次报销额度怎么处理？"},
                 {"kind": "stay", "prompt": "这次要不要提前一晚？"},
             ]}
-            model.chat.completions.create = AsyncMock(return_value=completion(json.dumps(draft)))
+            model.chat.completions.create = AsyncMock(return_value=streamed_completion(json.dumps(draft)))
             service.context.interpreter = Interpreter(model, settings)
             search = AsyncMock(wraps=service.context.candidates.search)
             service.context.candidates.search = search
-            paused = await command(client, command_id="first", type="message", message="周五去杭州开会，当天往返，公司报销")
+            events = sse_events(await client.post("/trips/trip/commands", json={
+                "command_id": "first", "type": "message", "message": "周五去杭州开会，当天往返，公司报销",
+            }))
+            assert [event["payload"]["delta"] for event in events[:-2] if event["event_type"] == "reasoning"] == [
+                "测试思考的第一段。", "测试思考的第二段。",
+            ]
+            assert "测试思考" not in json.dumps(repo.receipts["first"]["outcome"], ensure_ascii=False)
+            assert model.chat.completions.create.await_args.kwargs["stream"] is True
+            assert events[-1]["event_type"] == "done"
+            paused = events[-2]
             assert paused["event_type"] == "needs_input"
+            assert paused["payload"]["suggested_fields"] == ["earliest_departure"]
+            search.assert_not_awaited()
             questions = paused["payload"]["questions"]
             assert [question["kind"] for question in questions] == ["priority", "reimbursement"]
             priority, reimbursement = [question["id"] for question in questions]
             service.graph = build_graph(service.graph.checkpointer)
             restored = (await client.get("/trips/trip")).json()
             assert restored["questions"] == questions
+            assert restored["suggested_fields"] == ["earliest_departure"]
+            assert restored["request"]["earliest_departure"] == earliest
             assert restored["request"]["trip_overrides"] == {"stay": "same_day"}
             assert (await command(client, command_id="first", type="message",
                                   message="周五去杭州开会，当天往返，公司报销"))["payload"]["questions"] == questions
@@ -187,6 +220,7 @@ def test_first_message_questions_restore_and_validate_before_candidate_loading(c
             })
             assert waiting["event_type"] == "needs_input"
             assert waiting["payload"]["questions"] == []
+            assert waiting["payload"]["suggested_fields"] == []
             assert waiting["payload"]["missing"] == ["work_address"]
             search.assert_not_awaited()
             result = await command(client, command_id="address", type="accept_input",
@@ -206,7 +240,7 @@ def test_preference_question_is_optional(choice_model_settings):
     async def scenario():
         settings = choice_model_settings
         async with flow_client() as (client, _, service), create_model_client(settings) as model:
-            model.chat.completions.create = AsyncMock(return_value=completion('{"intent":"generate","patch":{}}'))
+            model.chat.completions.create = AsyncMock(return_value=streamed_completion('{"intent":"generate","patch":{}}'))
             service.context.interpreter = Interpreter(model, settings)
             paused = await command(client, command_id="first", type="message", message="周五去杭州开会")
             assert all(question["optional"] for question in paused["payload"]["questions"])
@@ -214,6 +248,70 @@ def test_preference_question_is_optional(choice_model_settings):
             terminal = await command(client, command_id="skip", type="accept_input", request_patch={})
             assert terminal["status"] == "ready"
             assert terminal["payload"]["current_version"]["request"]["trip_overrides"] == {}
+    run(scenario())
+
+
+def test_edit_first_failed_attempt_without_a_version():
+    async def scenario():
+        async with flow_client() as (client, _, service):
+            service.context.candidates = FixtureCandidates()
+            failed = await command(client, type="generate", command_id="bad-city",
+                                   request_patch={"destination": "西湖大学", "budget_cents": 60000})
+            assert failed["status"] == "failed"
+            assert failed["payload"]["current_version"] is None
+            service.graph = build_graph(service.graph.checkpointer)
+            draft = (await client.get("/trips/trip")).json()
+            assert draft["request"]["destination"] == "西湖大学"
+            assert draft["request"]["budget_cents"] == 60000
+
+            fixed = await command(client, type="generate", command_id="fix-city", request_patch={"destination": "杭州"})
+            assert fixed["status"] == "ready"
+            saved = fixed["payload"]["current_version"]
+            assert saved["request"]["destination"] == "杭州"
+            assert saved["request"]["budget_cents"] == 60000
+
+            bypass = await client.post("/trips/trip/commands", json={
+                "type": "generate", "command_id": "unversioned-edit", "request_patch": {"budget_cents": 70000},
+            })
+            assert bypass.status_code == 409
+            assert bypass.json()["error"]["code"] == "modify_command_required"
+
+    run(scenario())
+
+
+@pytest.mark.parametrize("option_id", ["origin", "other"])
+def test_return_shorthand_waits_for_confirmation_before_query(option_id):
+    async def scenario():
+        async with flow_client() as (client, _, service):
+            search = AsyncMock(wraps=service.context.candidates.search)
+            service.context.candidates.search = search
+            origin = "上海财经大学国定路校区"
+            await command(client, type="generate", command_id="draft", request_patch={"origin": origin, "work_address": None})
+            paused = await command(client, type="accept_input", command_id="add-addresses",
+                                   request_patch={"return_to": "上财", "work_address": "西湖大学云栖校区"})
+            question, = paused["payload"]["questions"]
+            assert question["kind"] == "return_location"
+            assert "上财" in question["prompt"] and origin in question["prompt"]
+            assert [option["id"] for option in question["options"]] == ["origin", "other"]
+            search.assert_not_awaited()
+
+            service.graph = build_graph(service.graph.checkpointer)
+            assert (await client.get("/trips/trip")).json()["questions"] == [question]
+            for choices, error in [({}, "answer_required"),
+                                   ({question["id"]: {"option_id": "other"}}, "return_location_required")]:
+                rejected = await client.post("/trips/trip/commands", json={"command_id": "invalid",
+                    "type": "accept_input", "request_patch": {}, "answers": choices})
+                assert rejected.status_code == 422
+                assert rejected.json()["error"]["code"] == error
+            search.assert_not_awaited()
+
+            patch = ({"origin": "上海财经大学武川路校区"} if option_id == "origin"
+                     else {"return_to": "上海虹桥站"})
+            result = await command(client, type="accept_input", command_id="resolve-return", request_patch=patch,
+                                   answers={question["id"]: {"option_id": option_id}})
+            assert result["event_type"] == "result"
+            search.assert_awaited_once()
+            assert search.await_args.args[0].return_to == (patch.get("origin") or patch["return_to"])
     run(scenario())
 
 

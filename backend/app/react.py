@@ -1,11 +1,18 @@
-"""Model-directed, bounded travel queries. The planner consumes these results separately."""
+"""Bounded model-directed queries, with optional feedback from the trip planner."""
 import json
+from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from datetime import datetime
 
 from openai import AsyncOpenAI, OpenAIError
 
 from .mcp_tools import MCPTools
+
+
+MAX_TIME_RELAXATION = 60
+MAX_COMPARISON_RELAXATION = 180
+TRY_TIME_WINDOW = "try_time_window"
+TIME_WINDOW_ARGS = {"depart_earlier_minutes": "提早出发的分钟数", "return_later_minutes": "推迟返回的分钟数"}
 
 
 class ReActError(ValueError):
@@ -45,12 +52,27 @@ def _model_result(name: str, result: dict) -> dict:
 
 async def run_travel_query(client: AsyncOpenAI, model: str, catalog: MCPTools, request: str, *,
                            now: datetime, same_day: bool = False, max_calls: int = 8,
-                           allowed_tools: set[str] | None = None, keep_partial: bool = False) -> QueryResult:
+                           allowed_tools: set[str] | None = None, keep_partial: bool = False,
+                           on_observation: Callable[[ToolObservation], None] | None = None,
+                           call_supplier: Callable[[str, dict], Awaitable[dict]] | None = None,
+                           review: Callable[[], Awaitable[dict | None]] | None = None,
+                           try_time_window: Callable[[dict], Awaitable[dict]] | None = None) -> QueryResult:
     definitions = [definition for definition in catalog.model_definitions(include_hotels=not same_day)
                    if allowed_tools is None or definition["function"]["name"] in allowed_tools]
     allowed = {tool["function"]["name"] for tool in definitions}
     if not allowed:
         raise ReActError("no_travel_tools")
+    if try_time_window:
+        definitions.append({"type": "function", "function": {
+            "name": TRY_TIME_WINDOW,
+            "description": "原条件无解后试查时间窗，或用 complete_itinerary=true 搜索完整备选，包括必要时过夜。",
+            "parameters": {"type": "object", "additionalProperties": False, "properties": {
+                **{name: {"type": "integer", "minimum": 1, "maximum": MAX_COMPARISON_RELAXATION, "description": label}
+                   for name, label in TIME_WINDOW_ARGS.items()},
+                "comparison_only": {"type": "boolean", "description": "仅查询待确认备选，使用比较查询的分钟上限"},
+                "complete_itinerary": {"type": "boolean", "description": "先放宽当天时刻，必要时比较过夜安排"},
+            }},
+        }})
 
     system = (
         f"你负责按用户需求查询差旅信息。当地当前时间为 {now.isoformat()}。"
@@ -62,9 +84,21 @@ async def run_travel_query(client: AsyncOpenAI, model: str, catalog: MCPTools, r
     )
     if same_day:
         system += "本次明确当天往返，酒店不在本次查询范围内。"
+    if review:
+        system += (
+            "首次先获取去返交通，再结束本步以让应用校验。收到应用的校验反馈后，"
+            "缺接驳时补查所列接驳，运输证据不足时补查缺失的方向或交通方式。"
+            "原条件无方案后，可在 max_time_adjustments_minutes 内尝试用户允许调整的时间。"
+            "如果找不到一整套行程，优先调用 try_time_window 传入 complete_itinerary=true，"
+            "先放宽出门或返回时间，仍无解就比较提前一晚与次日返程。"
+            "备选须给出接驳、会议和住宿时间，列出调整条件，由用户决定是否采用。"
+            "缺少供应商调用预算时，对比工具仍可复用本轮已取得的证据。"
+            "供应商没有返回数据、调用失败与时间筛除分别判断。"
+        )
     messages = [{"role": "system", "content": system}, {"role": "user", "content": request}]
     observations = []
     completed: dict[tuple[str, str], dict] = {}
+    last_review = -1
 
     while True:
         try:
@@ -81,6 +115,15 @@ async def run_travel_query(client: AsyncOpenAI, model: str, catalog: MCPTools, r
         if not message.tool_calls:
             if choice.finish_reason != "stop" or not message.content:
                 raise ReActError("tool_model_output_incomplete")
+            if review and len(observations) != last_review:
+                last_review = len(observations)
+                feedback = await review()
+                if feedback and len(observations) < max_calls:
+                    messages.extend([
+                        {"role": "assistant", "content": message.content},
+                        {"role": "user", "content": "应用校验反馈：" + json.dumps(feedback, ensure_ascii=False)},
+                    ])
+                    continue
             return QueryResult(message.content, observations)
         if choice.finish_reason != "tool_calls" or any(call.type != "function" for call in message.tool_calls):
             raise ReActError("tool_model_output_incomplete")
@@ -98,10 +141,14 @@ async def run_travel_query(client: AsyncOpenAI, model: str, catalog: MCPTools, r
                 arguments = json.loads(call.function.arguments)
             except ValueError:
                 arguments = None
-            if name not in allowed:
-                result = {"ok": False, "error": "tool_not_available"}
-            elif not isinstance(arguments, dict):
+            if not isinstance(arguments, dict):
                 result = {"ok": False, "error": "invalid_tool_arguments"}
+            elif name == TRY_TIME_WINDOW and try_time_window:
+                result = await try_time_window(arguments)
+            elif name not in allowed:
+                result = {"ok": False, "error": "tool_not_available"}
+            elif call_supplier:
+                result = await call_supplier(name, arguments)
             else:
                 key = name, json.dumps(arguments, sort_keys=True)
                 result = completed.get(key)
@@ -109,6 +156,9 @@ async def run_travel_query(client: AsyncOpenAI, model: str, catalog: MCPTools, r
                     result = await catalog.call(name, arguments)
                     if result["ok"]:
                         completed[key] = result
-            observations.append(ToolObservation(name, arguments if isinstance(arguments, dict) else {}, result))
+            observation = ToolObservation(name, arguments if isinstance(arguments, dict) else {}, result)
+            observations.append(observation)
+            if on_observation and name in allowed:
+                on_observation(observation)
             messages.append({"role": "tool", "tool_call_id": call.id,
                              "content": json.dumps(_model_result(name, result), ensure_ascii=False)})

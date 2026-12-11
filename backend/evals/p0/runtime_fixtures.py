@@ -73,7 +73,7 @@ class FixtureCandidates:
     def __init__(self, load=match_snapshot):
         self.load = load
 
-    async def search(self, request, *, previous, changed_fields, now):
+    async def search(self, request, *, previous, changed_fields, now, on_progress=None, relaxable_time_fields=frozenset()):
         try:
             snapshot = self.load(request)
         except CandidateUnavailable as exc:

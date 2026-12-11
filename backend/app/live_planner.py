@@ -1,15 +1,26 @@
 """Directed route and feasibility rules for bounded live candidate searches."""
 import json
 from datetime import datetime, timedelta
-from itertools import pairwise
+from itertools import groupby, pairwise
 from uuid import NAMESPACE_URL, uuid5
 
 from .preferences import merge_preferences
-from .schemas import CandidateSnapshot, HotelCandidate, Plan, PlanResult, PlanStatus, TransportCandidate, TripRequest, TripVersion
+from .schemas import (Buffers, CandidateSnapshot, HotelCandidate, ItineraryStep, Plan, PlanResult, PlanStatus,
+                      TransportCandidate, TripRequest, TripVersion)
 
 
 def route_key(leg: tuple[str, str, str, str]) -> str:
     return json.dumps(leg, ensure_ascii=False, separators=(",", ":"))
+
+
+def stay_dates(request, outbound, returning):
+    first, last = request.work_slots[0].start.date(), request.work_slots[-1].end.date()
+    arrival = outbound.arrive + timedelta(minutes=getattr(request.buffers, f"{outbound.mode}_exit"))
+    return min(arrival.date(), first), max(last, returning.depart.date())
+
+
+def _stay_after_work(request, hotel):
+    return hotel is not None and hotel.checkin == request.work_slots[-1].end.date()
 
 
 def travel_legs(request: TripRequest, outbound: TransportCandidate, returning: TransportCandidate,
@@ -20,7 +31,11 @@ def travel_legs(request: TripRequest, outbound: TransportCandidate, returning: T
         "back": ((request.work_address, destination, returning.from_location, destination), 1),
         "home": ((returning.to, return_city, request.return_to, return_city), 1),
     }
-    if hotel:
+    if _stay_after_work(request, hotel):
+        legs["work"] = ((outbound.to, destination, request.work_address, destination), 1)
+        legs["checkin"] = ((request.work_address, destination, hotel.address, destination), 1)
+        legs["back"] = ((hotel.address, destination, returning.from_location, destination), 1)
+    elif hotel:
         days = len({slot.start.date() for slot in request.work_slots})
         legs["checkin"] = ((outbound.to, destination, hotel.address, destination), 1)
         legs["work"] = ((hotel.address, destination, request.work_address, destination), days)
@@ -40,6 +55,93 @@ def seat_comfort(ticket: TransportCandidate) -> int:
     return int(any(name in label for name in ("二等", "经济", "硬卧", "硬座")))
 
 
+def door_times(ticket: TransportCandidate, buffers: Buffers, before: int, after: int) -> tuple[datetime, datetime]:
+    entry = timedelta(minutes=getattr(buffers, f"{ticket.mode}_entry") + before)
+    exit_time = timedelta(minutes=getattr(buffers, f"{ticket.mode}_exit") + after)
+    return ticket.depart - entry, ticket.arrive + exit_time
+
+
+def _build_itinerary(request, outbound, returning, hotel, legs, routes, depart_home, leave_work):
+    steps = []
+    buffers = request.buffers
+    work_buffer = timedelta(minutes=buffers.work)
+
+    def add(kind, title, start, end, **references):
+        if end > start:
+            steps.append(ItineraryStep(kind=kind, title=title, start=start, end=end, **references))
+
+    def transfer(name, start):
+        leg, _ = legs[name]
+        end = start + timedelta(minutes=routes[name].minutes)
+        add("transfer", f"{leg[0]} → {leg[2]}", start, end, transfer_key=route_key(leg))
+        return end
+
+    def main_transport(ticket, reached_station):
+        station_type = "站" if ticket.mode == "rail" else "机场"
+        add("buffer", f"进{station_type}预留", reached_station, ticket.depart)
+        add("transport", f"{ticket.from_location} → {ticket.to}", ticket.depart, ticket.arrive, transport_id=ticket.id)
+        exit_at = ticket.arrive + timedelta(minutes=getattr(buffers, f"{ticket.mode}_exit"))
+        add("buffer", f"出{station_type}预留", ticket.arrive, exit_at)
+        return exit_at
+
+    def check_in(start):
+        reached = transfer("checkin", start)
+        if not hotel.checkin_from:
+            return reached
+        ready = max(reached, datetime.combine(hotel.checkin, hotel.checkin_from, tzinfo=reached.tzinfo))
+        add("buffer", "等候酒店入住", reached, ready)
+        return ready
+
+    arrival = main_transport(outbound, transfer("depart", depart_home))
+    after_work = _stay_after_work(request, hotel)
+    hotel_arrival = check_in(arrival) if hotel and not after_work else arrival
+    for index, (day, day_slots) in enumerate(groupby(request.work_slots, key=lambda slot: slot.start.date())):
+        slots = list(day_slots)
+        if index:
+            hotel_arrival = transfer("hotel", previous_end)
+        if hotel and not after_work:
+            leave_hotel = slots[0].start - work_buffer - timedelta(minutes=routes["work"].minutes)
+            add("stay", hotel.name or "住宿", hotel_arrival, leave_hotel)
+            arrival = leave_hotel
+        reached_work = transfer("work", arrival)
+        add("buffer", "到会预留", reached_work, reached_work + work_buffer)
+        for slot in slots:
+            add("work", request.work_address, slot.start, slot.end)
+        previous_end = slots[-1].end
+    if after_work:
+        hotel_arrival = check_in(previous_end)
+        add("stay", hotel.name or "住宿", hotel_arrival, leave_work)
+    transfer("home", main_transport(returning, transfer("back", leave_work)))
+    return steps
+
+
+def journey_key(plan: Plan, tickets: dict[str, TransportCandidate]):
+    return tuple((t.mode, t.number, t.from_location, t.to, t.depart, t.arrive)
+                 for t in (tickets[key] for key in plan.transport_ids)), plan.hotel_id
+
+
+def _summarize_itinerary(request, outbound, returning, hotel, itinerary, depart_home, home) -> str:
+    def when(value):
+        time = value.strftime("%H:%M")
+        return time if value.date() == depart_home.date() else f"{value.month}月{value.day}日 {time}"
+
+    meeting_index = next(index for index, step in enumerate(itinerary) if step.kind == "work")
+    meeting = itinerary[meeting_index]
+    preceding = itinerary[meeting_index - 1]
+    reached_work = preceding.start if preceding.kind == "buffer" and preceding.title == "到会预留" else preceding.end
+    outbound_name = outbound.number or ("高铁" if outbound.mode == "rail" else "航班")
+    return_name = returning.number or ("高铁" if returning.mode == "rail" else "航班")
+    after_work = _stay_after_work(request, hotel)
+    staying = f"抵达后在{hotel.name or hotel.address}住宿。" if hotel and not after_work else ""
+    after_meeting = f"会后在{hotel.name or hotel.address}住宿。" if after_work else ""
+    remaining_work = "后续工作安排见时间线。" if len(request.work_slots) > 1 else ""
+    return (f"{when(depart_home)} 从{request.origin}出门，{when(outbound.depart)} 在{outbound.from_location}乘坐 {outbound_name}，"
+            f"{when(outbound.arrive)} 到{outbound.to}。{staying}预计 {when(reached_work)} 到会场，"
+            f"{when(meeting.start)}–{when(meeting.end)} 开会。{remaining_work}{after_meeting}"
+            f"{when(returning.depart)} 从{returning.from_location}乘坐 {return_name} 返程，"
+            f"预计 {when(home)} 抵达{request.return_to}。")
+
+
 def check_live_combination(request: TripRequest, snapshot: CandidateSnapshot,
                            outbound: TransportCandidate, returning: TransportCandidate,
                            hotel: HotelCandidate | None, previous: TripVersion | None) -> tuple[Plan | None, str | None]:
@@ -57,14 +159,11 @@ def check_live_combination(request: TripRequest, snapshot: CandidateSnapshot,
             return None, "locked_content"
     slots, buffers = request.work_slots, request.buffers
     delta = lambda name: timedelta(minutes=routes[name].minutes)
-    buffer = lambda ticket, suffix: timedelta(minutes=getattr(buffers, f"{ticket.mode}_{suffix}"))
-    arrival = outbound.arrive + buffer(outbound, "exit")
-    depart_home = outbound.depart - buffer(outbound, "entry") - delta("depart")
-    back_entry = returning.depart - buffer(returning, "entry")
-    home = returning.arrive + buffer(returning, "exit") + delta("home")
+    depart_home, arrival = door_times(outbound, buffers, routes["depart"].minutes, 0)
+    leave_work, home = door_times(returning, buffers, routes["back"].minutes, routes["home"].minutes)
     if depart_home < request.earliest_departure:
         return None, "departure_buffer"
-    if slots[-1].end + delta("back") > back_entry:
+    if slots[-1].end > leave_work:
         return None, "return_buffer"
     if home > request.latest_return:
         return None, "latest_return"
@@ -74,9 +173,13 @@ def check_live_combination(request: TripRequest, snapshot: CandidateSnapshot,
     work_buffer = timedelta(minutes=buffers.work)
     hotel_unknown = []
     if hotel:
-        if hotel.checkin != arrival.date() or hotel.checkout != slots[-1].end.date():
+        after_work = _stay_after_work(request, hotel)
+        checkin, checkout = stay_dates(request, outbound, returning)
+        if (hotel.checkin, hotel.checkout) != (checkin, checkout):
             return None, "hotel_dates"
-        ready = arrival + delta("checkin")
+        if not after_work and returning.depart.date() > slots[-1].end.date():
+            return None, "hotel_dates"
+        ready = (slots[-1].end if after_work else arrival) + delta("checkin")
         if hotel.checkin_from:
             ready = max(ready, datetime.combine(hotel.checkin, hotel.checkin_from, tzinfo=arrival.tzinfo))
         if ready.date() != hotel.checkin:
@@ -85,10 +188,16 @@ def check_live_combination(request: TripRequest, snapshot: CandidateSnapshot,
                                     for a, b in pairwise(slots) if a.end.date() != b.start.date()):
             return None, "work_buffer"
         hotel_unknown = ["hotel_reception_times_unknown"] if not (hotel.checkin_from and hotel.checkout_by) else []
-        if hotel.checkout_by and datetime.combine(hotel.checkout, hotel.checkout_by, tzinfo=arrival.tzinfo) < ready:
-            return None, "hotel_checkout"
-        arrival = ready
-    elif arrival.date() < slots[-1].end.date():
+        if after_work:
+            if hotel.checkout_by:
+                leave_work = min(leave_work, datetime.combine(hotel.checkout, hotel.checkout_by, tzinfo=arrival.tzinfo))
+            if ready >= leave_work:
+                return None, "hotel_checkout"
+        else:
+            if hotel.checkout_by and datetime.combine(hotel.checkout, hotel.checkout_by, tzinfo=arrival.tzinfo) < ready:
+                return None, "hotel_checkout"
+            arrival = ready
+    elif arrival.date() < slots[-1].end.date() or returning.depart.date() > slots[-1].end.date():
         return None, "missing_hotel_candidates"
     margin = slots[0].start - arrival - delta("work") - work_buffer
     if margin < timedelta(0):
@@ -128,6 +237,9 @@ def check_live_combination(request: TripRequest, snapshot: CandidateSnapshot,
         return None, "reimbursement_cap"
 
     warnings = []
+    if any(route.mode == "transit" or (route.other_mode and route.other_mode.mode == "transit")
+           for route in routes.values()):
+        warnings.append("公交耗时为查询时估算，清晨或夜间请核实首末班车及该时段耗时。")
     if unknown:
         warnings.append("完整费用待核实；已知小计仅包含有明确金额的项目。")
     if unknown and (request.budget_hard or request.reimbursement_cap_cents is not None):
@@ -144,12 +256,16 @@ def check_live_combination(request: TripRequest, snapshot: CandidateSnapshot,
         warnings.append("供应商准点率缺失时按到会余量排序。")
     trip_time = (slots[0].start - depart_home) + (home - slots[-1].end)
     plan_id = str(uuid5(NAMESPACE_URL, "|".join((outbound.id, returning.id, hotel.id if hotel else "-"))))
+    itinerary = _build_itinerary(request, outbound, returning, hotel, legs, routes, depart_home, leave_work)
     plan = Plan(id=plan_id,
                 transport_ids=[outbound.id, returning.id], hotel_id=hotel.id if hotel else None,
                 known_subtotal_cents=known, total_cents=None if unknown else known, unknown_costs=sorted(unknown),
                 arrival_home=home, door_minutes=int(trip_time.total_seconds() // 60),
                 commute_minutes=routes["work"].minutes, arrival_margin_minutes=int(margin.total_seconds() // 60),
-                punctuality_pct=reported_rate, warnings=warnings)
+                punctuality_pct=reported_rate, warnings=warnings,
+                transfer_keys=[route_key(leg) for leg, _ in legs.values()],
+                itinerary=itinerary,
+                summary=_summarize_itinerary(request, outbound, returning, hotel, itinerary, depart_home, home))
     return plan, None
 
 
@@ -157,10 +273,12 @@ def select_live_plans(request: TripRequest, snapshot: CandidateSnapshot, plans: 
     if not plans:
         labels = {"budget": "已知费用超过预算", "reimbursement_cap": "已知费用超过报销上限",
                   "hotel_reference_cap": "酒店参考价筛选无匹配", "hotel_cap": "逐晚酒店报价超过上限",
-                  "departure_buffer": "出发接驳或进站时间不足", "work_buffer": "到会缓冲不足",
-                  "return_buffer": "返程接驳或进站时间不足", "latest_return": "预计返回超过最晚时间",
+                  "departure_buffer": "部分交通候选需早于设定时间离开出发地点",
+                  "work_buffer": "到会缓冲不足", "return_buffer": "会议结束后到站或进站时间不足",
+                  "latest_return": "计入到站后的接驳后，预计抵达返回地点超时",
                   "missing_routes": "部分接驳数据缺失", "missing_transport_candidates": "去程或返程候选不足",
                   "missing_hotel_candidates": "未查到匹配住宿", "locked_content": "本次候选无法保留已锁定项目",
+                  "amap_rate_limited": "高德接驳查询受限，部分路线暂未核实",
                   "query_budget_reached": "已达到查询上限", "same_day_multi_day_conflict": "当天往返与多日工作冲突"}
         reasons = "、".join(labels[code] for code in sorted(conflicts) if code in labels)
         return PlanResult(status=PlanStatus.DATA_UNAVAILABLE, conflicts=sorted(conflicts),
@@ -196,8 +314,7 @@ def select_live_plans(request: TripRequest, snapshot: CandidateSnapshot, plans: 
         if prefs.transport in ("air", "rail") else 0, key(plan), price(plan), plan.id))
     selected = [ordered[0]]
     for plan in ordered[1:]:
-        if all(abs(price(plan) - price(old)) >= 3000 or abs(plan.door_minutes - old.door_minutes) >= 15
-               or comfort(plan) != comfort(old) or plan.hotel_id != old.hotel_id
+        if all(journey_key(plan, tickets) != journey_key(old, tickets)
                or plan.punctuality_pct != old.punctuality_pct for old in selected):
             selected.append(plan)
             if len(selected) == 3:

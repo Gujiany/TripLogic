@@ -10,11 +10,14 @@ from mcp.server.fastmcp import FastMCP
 from openai.types.chat import ChatCompletion
 
 from backend.app.flyai_mcp import create_flyai_server
+from backend.app.interpreter import ExtractedCommand
+from backend.app.live_candidates import LiveCandidates, RAIL, SearchCalls
 from backend.app.mcp_tools import LOCAL_MCP_URL, MCPTools, connect_mcp
 from backend.app.providers import FlyAIHotels
-from backend.app.react import ReActError, run_travel_query
-from backend.tests.test_p2_candidates import ITEM
-from test_p1_flow import run
+from backend.app.react import TRY_TIME_WINDOW, ReActError, run_travel_query
+from backend.app.schemas import TimeAlternative, TripVersion
+from backend.tests.test_p2_candidates import ITEM, LiveFixture, live_request
+from test_p1_flow import command, flow_client, run, sse_events
 
 
 NOW = datetime.fromisoformat("2026-12-11T09:00:00+08:00")
@@ -57,6 +60,10 @@ async def sample_catalog():
     @amap.tool()
     def maps_geo(address: str, city: str) -> dict[str, str]:
         geocode(address, city)
+        if address == "限流测试点" and geocode.call_count == 1:
+            raise ValueError("CUQPS_HAS_EXCEEDED_THE_LIMIT")
+        if address == "持续限流测试点":
+            raise ValueError("CUQPS_HAS_EXCEEDED_THE_LIMIT")
         return {"location": "121.52,31.23" if address == ITEM["address"] else "121.48,31.22"}
 
     @amap.tool()
@@ -83,6 +90,8 @@ async def sample_catalog():
 
 async def train_to_station():
     async with sample_catalog() as (catalog, train, geo, _, hotel):
+        observed = []
+
         async def respond(**request):
             assert request["tool_choice"] == "auto"
             assert request["extra_body"] == {"thinking": {"type": "disabled"}}
@@ -94,6 +103,7 @@ async def train_to_station():
                 return completion(calls=[("train", "variflight__searchTrainTickets", {
                     "from_city": "上海", "to_city": "杭州", "date": "2026-12-12"})])
             if latest["tool_call_id"] == "train":
+                assert [item.name for item in observed] == ["variflight__searchTrainTickets"]
                 table = json.loads(latest["content"])["data"]
                 assert "fromTccode" not in table["columns"]
                 first = dict(zip(table["columns"], table["rows"][0]))
@@ -107,7 +117,8 @@ async def train_to_station():
         client = Mock()
         client.chat.completions.create = AsyncMock(side_effect=respond)
         result = await run_travel_query(client, "deepseek-flash", catalog,
-                                        "查询明天往返杭州的高铁并定位到达站", now=NOW)
+                                        "查询明天往返杭州的高铁并定位到达站", now=NOW,
+                                        on_observation=observed.append)
         assert [item.name for item in result.observations] == ["variflight__searchTrainTickets", "amap__maps_geo"]
         assert result.observations[0].result["data"][0]["fromTccode"] == "internal"
         train.assert_called_once_with("上海", "杭州", "2026-12-12")
@@ -174,4 +185,164 @@ async def same_day_and_invalid_calls():
 @pytest.mark.parametrize("scenario", [train_to_station, hotel_to_transfer, same_day_and_invalid_calls],
                          ids=lambda scenario: scenario.__name__)
 def test_react_tools(scenario):
+    run(scenario())
+
+
+def test_amap_rate_limit_retries_once_and_uses_query_budget(monkeypatch):
+    async def scenario():
+        async with sample_catalog() as (catalog, _, geocode, _, _):
+            delay = AsyncMock()
+            monkeypatch.setattr("backend.app.live_candidates.asyncio", Mock(sleep=delay))
+            calls = SearchCalls(catalog, NOW)
+            calls.remaining = 3
+            tool = "amap__maps_geo"
+            recovered = {"address": "限流测试点", "city": "上海"}
+            assert (await calls.call_supplier(tool, recovered))["ok"]
+            assert calls.remaining == 1 and not calls.rate_limited
+            delay.assert_awaited_once_with(1)
+            assert (await calls.call_supplier(tool, recovered))["ok"]
+            assert geocode.call_count == 2
+
+            unavailable = {"address": "持续限流测试点", "city": "上海"}
+            assert await calls.call_supplier(tool, unavailable) == {"ok": False, "error": "amap_rate_limited"}
+            assert calls.remaining == 0 and calls.rate_limited
+            assert geocode.call_count == 3
+            delay.assert_awaited_once_with(1)
+    run(scenario())
+
+
+@pytest.mark.parametrize("mode", ["authorized", "edited", "comparison"])
+def test_live_react_time_alternative_retains_confirmed_version(mode):
+    async def scenario():
+        request, work = live_request(overnight=False)
+        fx = LiveFixture(work, overnight=False)
+        fx.model_definitions = Mock(return_value=[{"type": "function", "function": {"name": RAIL}}])
+        model = Mock()
+        settings = fx.service().settings
+        proposed = work.replace(hour=7)
+        edited = work.replace(hour=6, minute=59)
+        edited_time = mode != "authorized"
+        checked = False
+
+        async def respond(**kwargs):
+            nonlocal checked
+            tools = {item["function"]["name"] for item in kwargs["tools"]}
+            messages = kwargs["messages"]
+            latest = messages[-1]
+            if len(messages) == 2:
+                assert TRY_TIME_WINDOW in tools
+                return completion(calls=[(direction, RAIL, {"from_city": start, "to_city": end, "date": str(work.date())})
+                    for direction, start, end in (("out", "北京", "上海"), ("back", "上海", "北京"))])
+            if latest.get("tool_call_id") == "back":
+                return completion(text="已取得去返程车次，进入校验。")
+            if latest["role"] == "user":
+                assert any(msg.get("tool_call_id") == "out" for msg in messages)
+                diagnostics = json.loads(latest["content"].removeprefix("应用校验反馈："))
+                assert diagnostics["time_filtered"] == {"earliest_departure": 1}
+                assert diagnostics["supplier_candidates"] == {"outbound": 1, "return": 1}
+                assert diagnostics["max_time_adjustments_minutes"] == ({} if edited_time else {"depart_earlier_minutes": 60})
+                assert diagnostics["max_comparison_adjustments_minutes"] == {"depart_earlier_minutes": 180}
+                checked = True
+                return completion(calls=[("oversize", TRY_TIME_WINDOW, {"depart_earlier_minutes": 61})])
+            result = json.loads(latest["content"])
+            if latest["tool_call_id"] == "oversize":
+                assert result["error"] == "time_adjustment_not_allowed"
+                if not edited_time:
+                    return completion(calls=[("trial", TRY_TIME_WINDOW, {"depart_earlier_minutes": 60})])
+                if mode == "comparison":
+                    return completion(calls=[("trial", TRY_TIME_WINDOW, {"comparison_only": True, "depart_earlier_minutes": 120})])
+            else:
+                assert result["data"]["feasible_plans"] == 1
+            return completion(text="查询结束。")
+
+        model.chat.completions.create = AsyncMock(side_effect=respond)
+        async with flow_client(1) as (client, _, service):
+            service.context.candidates = fx.service()
+            assert (await client.post("/trips", json={"request": request.model_dump(mode="json")})).status_code == 201
+            old = (await command(client, type="generate", command_id="original"))["payload"]["current_version"]
+            confirmed = await command(client, type="confirm", command_id="confirm", expected_version_id=old["version_id"],
+                                      plan_id=old["selected_plan_id"])
+            old = confirmed["payload"]["current_version"]
+            assert old["confirmed"]
+            fx.calls.clear()
+            service.context.candidates = LiveCandidates(settings, model, open_catalog=fx.open)
+            service.context.interpreter = Mock(extract=AsyncMock(return_value=ExtractedCommand.model_validate({
+                "intent": "modify", "patch": {"earliest_departure": proposed.isoformat()},
+                "suggested_fields": ["earliest_departure"],
+            })))
+            await command(client, type="modify", command_id="review", expected_version_id=old["version_id"], message="调整出发")
+            submitted = {"earliest_departure": edited.isoformat()} if edited_time else {}
+            events = sse_events(await client.post("/trips/trip/commands", json={"type": "accept_input", "command_id": "approve",
+                "request_patch": submitted, "allow_time_relaxation": True}))
+            terminal = events[-2]["payload"]
+            assert checked
+            assert [name for name, _ in fx.calls].count(RAIL) == 2
+            original_version = TripVersion.model_validate(old)
+            assert TripVersion.model_validate(terminal["current_version"]) == original_version
+            view = (await client.get("/trips/trip")).json()
+            assert TripVersion.model_validate(view["current_version"]) == original_version
+            assert view["request"]["earliest_departure"] == (edited if edited_time else proposed).isoformat()
+            alternative = terminal["result"]["alternative"]
+            assert TimeAlternative.model_validate(view["latest_result"]["alternative"]) == TimeAlternative.model_validate(alternative)
+            assert alternative["comparison_only"] == edited_time
+            before = edited if edited_time else proposed
+            after = work.replace(hour=6, minute=5 if edited_time else 0)
+            assert alternative["changes"] == [{"field": "earliest_departure", "before": before.isoformat(),
+                                                "after": after.isoformat()}]
+            assert any(event["payload"].get("stage") == "checking_time_alternative" for event in events)
+            assert terminal["result"]["plans"] == []
+            assert len(alternative["plans"]) == 1
+    run(scenario())
+
+
+@pytest.mark.parametrize("retry_route", [True, False])
+def test_live_react_reports_and_can_fill_a_missing_route(retry_route):
+    async def scenario():
+        request, work = live_request(overnight=False)
+        fx = LiveFixture(work, overnight=False)
+        route_tool = "amap__maps_direction_driving"
+        fx.model_definitions = Mock(return_value=[{"type": "function", "function": {"name": name}}
+                                                 for name in (RAIL, route_tool)])
+        supplier_call = fx.call
+        failed_route = None
+
+        async def call(name, arguments):
+            nonlocal failed_route
+            if name == route_tool and (failed_route is None or (not retry_route and arguments == failed_route)):
+                failed_route = arguments
+                return {"ok": False, "error": "tool_timeout"}
+            return await supplier_call(name, arguments)
+
+        async def respond(**kwargs):
+            messages = kwargs["messages"]
+            latest = messages[-1]
+            if len(messages) == 2:
+                return completion(calls=[(direction, RAIL, {"from_city": start, "to_city": end, "date": str(work.date())})
+                    for direction, start, end in (("out", "北京", "上海"), ("back", "上海", "北京"))])
+            if latest["role"] == "user":
+                feedback = json.loads(latest["content"].removeprefix("应用校验反馈："))
+                assert feedback["conflicts"] == ["missing_routes"]
+                leg, = feedback["missing_routes"]
+                assert leg["error"] == "tool_timeout"
+                route_args = {"origin": fx.locations[leg["from"]], "destination": fx.locations[leg["to"]]}
+                assert route_args == failed_route
+                if retry_route:
+                    return completion(calls=[("route", route_tool, route_args)])
+            return completion(text="交给应用校验。")
+
+        fx.call = call
+        model = Mock()
+        model.chat.completions.create = AsyncMock(side_effect=respond)
+        provider = LiveCandidates(fx.service().settings, model, open_catalog=fx.open)
+        _, result = await provider.search(request, previous=None, changed_fields=set(), now=NOW)
+        assert result.alternative is None
+        if retry_route:
+            assert len(result.plans) == 1
+            assert fx.calls.count((route_tool, failed_route)) == 1
+        else:
+            assert not result.plans
+            assert "高德查询超时" in result.explanation
+            assert f"{request.origin} → 北京南站" in result.explanation
+            assert fx.calls.count((route_tool, failed_route)) == 0
+        assert fx.sessions == ([('variflight', 'amap')] if retry_route else [('variflight', 'amap'), ('flyai',)])
     run(scenario())

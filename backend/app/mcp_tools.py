@@ -22,13 +22,14 @@ ALLOWED_TOOLS = {
                    "searchFlightsByNumber", "getFlightPriceByCities", "flightHappinessIndex",
                    "getFlightAndTrainTransferInfo"},
     "amap": {"maps_geo", "maps_direction_driving", "maps_direction_walking",
-             "maps_direction_transit_integrated"},
+             "maps_direction_transit_integrated", "maps_text_search", "maps_search_detail"},
     "flyai": {"search_hotels"},
 }
 VARIFLIGHT_URL = "https://ai.variflight.com/servers/tripmatch/mcp"
 AMAP_URL = "https://mcp.amap.com/mcp"
 LOCAL_MCP_URL = "http://127.0.0.1:8000/mcp"
 REQUEST_TIMEOUT = 55
+AMAP_RATE_LIMIT_CODES = {"10014", "10019", "10020", "10021"}
 MAX_TRIPMATCH_RESPONSE_CHARS = 2_000_000
 TRIPMATCH_TEXT_PREFIX = {"variflight__searchTrainTickets": "Train tickets: ",
                          "variflight__getFlightPriceByCities": "Flight prices: ",
@@ -137,12 +138,18 @@ class MCPTools:
             return {"ok": False, "error": "tool_timeout"}
         except Exception:
             return {"ok": False, "error": "tool_transport_error"}
-        if result.isError:
-            return {"ok": False, "error": "tool_execution_error"}
-        if result.structuredContent is not None:
-            return {"ok": True, "data": result.structuredContent}
         texts = [block.text for block in result.content if isinstance(block, TextContent)]
-        if not texts or any(text.lstrip().startswith("Error executing tool") for text in texts):
+        if result.isError or (result.structuredContent is None
+                              and any(text.lstrip().startswith("Error executing tool") for text in texts)):
+            error = "tool_execution_error"
+            if tool.provider == "amap" and any("QPS_HAS_EXCEEDED_THE_LIMIT" in part for part in texts):
+                error = "amap_rate_limited"
+            return {"ok": False, "error": error}
+        if result.structuredContent is not None:
+            if tool.provider == "amap" and str(result.structuredContent.get("infocode")) in AMAP_RATE_LIMIT_CODES:
+                return {"ok": False, "error": "amap_rate_limited"}
+            return {"ok": True, "data": result.structuredContent}
+        if not texts:
             return {"ok": False, "error": "tool_execution_error"}
         content = "\n".join(texts)
         prefix = TRIPMATCH_TEXT_PREFIX.get(name)
@@ -152,6 +159,8 @@ class MCPTools:
             data = json.loads(content)
         except ValueError:
             data = content
+        if tool.provider == "amap" and isinstance(data, dict) and str(data.get("infocode")) in AMAP_RATE_LIMIT_CODES:
+            return {"ok": False, "error": "amap_rate_limited"}
         return {"ok": True, "data": data}
 
 

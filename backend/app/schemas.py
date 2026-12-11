@@ -43,6 +43,7 @@ class Contract(BaseModel):
 
 class Preferences(Contract):
     transport: Literal["rail", "air", "any"] | None = None
+    ground_transport: Literal["compare", "transit", "transit_only", "driving_only"] | None = None
     ranking: Literal["cost", "time", "commute", "comfort", "reliability", "any"] | None = None
     stay: Literal["same_day", "overnight_allowed", "any"] | None = None
     hotel_brands: list[Text] = Field(default_factory=list)
@@ -86,6 +87,22 @@ class WorkSlot(Contract):
         return self
 
 
+SuggestedTimeField = Literal["earliest_departure", "latest_return", "work_slots"]
+PlaceField = Literal["origin", "work_address", "return_to"]
+
+
+class PlaceLookup(Contract):
+    keyword: Annotated[Text, Field(max_length=160)]
+    city: Annotated[Text, Field(max_length=80)] | None = None
+
+
+class MapPlace(Contract):
+    id: Identifier
+    name: Text
+    address: str = ""
+    label: Text
+
+
 class TripRequest(Contract):
     """允许部分需求进入补齐流程。PATCH 必须用 exclude_unset=True 合并。
 
@@ -96,6 +113,7 @@ class TripRequest(Contract):
     return_to: Text | None = None
     destination: Text | None = None
     work_address: Text | None = None
+    map_places: dict[PlaceField, MapPlace] = Field(default_factory=dict)
     earliest_departure: BeijingTime | None = None
     latest_return: BeijingTime | None = None
     work_slots: list[WorkSlot] | None = None
@@ -213,12 +231,17 @@ class HotelCandidate(Contract):
         return self
 
 
-class RouteCandidate(Contract):
+class TransferEstimate(Contract):
+    mode: Literal["driving", "transit"] | None = None
     minutes: Minutes
     cost_cents: Cents | None
+
+
+class RouteCandidate(TransferEstimate):
     uses: Annotated[int, Field(strict=True, ge=1)]
     cost_kind: Literal["estimated", "quoted", "fixed"]
     queried_at: BeijingTime | None = None
+    other_mode: TransferEstimate | None = None
 
 
 class CandidateSnapshot(Contract):
@@ -243,6 +266,15 @@ class CandidateSnapshot(Contract):
         return self
 
 
+class ItineraryStep(Contract):
+    kind: Literal["transfer", "transport", "buffer", "work", "stay"]
+    title: Text
+    start: BeijingTime
+    end: BeijingTime
+    transfer_key: str | None = None
+    transport_id: Identifier | None = None
+
+
 class Plan(Contract):
     id: Identifier
     transport_ids: list[Identifier] = Field(min_length=2, max_length=2)
@@ -256,6 +288,9 @@ class Plan(Contract):
     warnings: list[Text] = Field(default_factory=list)
     arrival_margin_minutes: Minutes | None = None
     punctuality_pct: Annotated[float, Field(ge=0, le=100)] | None = None
+    transfer_keys: list[str] = Field(default_factory=list)
+    itinerary: list[ItineraryStep] = Field(default_factory=list)
+    summary: str | None = None
 
     @model_validator(mode="after")
     def check_costs(self):
@@ -278,6 +313,23 @@ class PlanStatus(str, Enum):
     DATA_UNAVAILABLE = "data_unavailable"
 
 
+TimeWindowField = Literal["earliest_departure", "latest_return"]
+
+
+class TimeWindowChange(Contract):
+    field: TimeWindowField
+    before: BeijingTime
+    after: BeijingTime
+
+
+class TimeAlternative(Contract):
+    changes: list[TimeWindowChange]
+    snapshot: CandidateSnapshot
+    plans: list[Plan]
+    comparison_only: bool = False
+    stay: Literal["overnight_allowed"] | None = None
+
+
 class PlanResult(Contract):
     status: PlanStatus
     plans: list[Plan] = Field(default_factory=list)
@@ -286,6 +338,10 @@ class PlanResult(Contract):
     missing: list[Text] = Field(default_factory=list)
     conflicts: list[Text] = Field(default_factory=list)
     explanation: str | None = None
+    alternative: TimeAlternative | None = None
+    main_transport: list[TransportCandidate] = Field(default_factory=list)
+    # Kept for old checkpoints that still contain synthesized address choices.
+    location_choices: dict[str, list[Text]] = Field(default_factory=dict, exclude=True)
 
     @model_validator(mode="after")
     def check_feasible(self):
@@ -350,8 +406,11 @@ class CommandType(str, Enum):
     RESUME = "resume"
 
 
+QuestionKind = Literal["priority", "reimbursement", "stay"]
+
+
 class QuestionDraft(Contract):
-    kind: Literal["priority", "reimbursement", "stay"]
+    kind: QuestionKind
     prompt: Annotated[str, Field(max_length=160), AfterValidator(_nonblank)]
 
 
@@ -362,6 +421,7 @@ class QuestionOption(Contract):
 
 
 class TripQuestion(QuestionDraft):
+    kind: QuestionKind | Literal["return_location"]
     id: Identifier
     optional: bool
     options: list[QuestionOption]
@@ -381,6 +441,7 @@ class TripCommand(Contract):
     expected_version_id: Identifier | None = None
     plan_id: Identifier | None = None
     answers: dict[Identifier, QuestionAnswer] = Field(default_factory=dict)
+    allow_time_relaxation: StrictBool = False
 
     @field_serializer("request_patch")
     def serialize_request_patch(self, value: TripRequest | None):
@@ -395,6 +456,8 @@ class TripCommand(Contract):
             raise ValueError("message 命令需要 message")
         if kind == CommandType.ACCEPT_INPUT and self.request_patch is None:
             raise ValueError("accept_input 命令需要已核对的 request_patch")
+        if self.allow_time_relaxation and kind != CommandType.ACCEPT_INPUT:
+            raise ValueError("只能在需求复核时授权试宽 AI 建议时间")
         if kind == CommandType.MODIFY and not (self.message or self.request_patch):
             raise ValueError("modify 命令需要 message 或 request_patch")
         if kind in (CommandType.MODIFY, CommandType.CONFIRM) and not self.expected_version_id:
@@ -403,7 +466,7 @@ class TripCommand(Contract):
             raise ValueError("confirm 命令需要 plan_id")
         if kind not in (CommandType.MESSAGE, CommandType.MODIFY) and self.message is not None:
             raise ValueError("此命令不接受 message")
-        if kind not in (CommandType.ACCEPT_INPUT, CommandType.MODIFY) and self.request_patch is not None:
+        if kind not in (CommandType.ACCEPT_INPUT, CommandType.GENERATE, CommandType.MODIFY) and self.request_patch is not None:
             raise ValueError("此命令不接受 request_patch")
         if kind != CommandType.CONFIRM and self.plan_id is not None:
             raise ValueError("只有 confirm 命令接受 plan_id")
@@ -427,6 +490,7 @@ class TripView(Contract):
     missing: list[Text] = Field(default_factory=list)
     questions: list[TripQuestion] = Field(default_factory=list)
     clarifications: list[Text] = Field(default_factory=list)
+    suggested_fields: list[SuggestedTimeField] = Field(default_factory=list)
 
 
 class PreferenceView(Contract):
@@ -450,7 +514,7 @@ class ProgressEvent(Contract):
     run_id: Identifier
     trip_id: Identifier
     node: Identifier
-    event_type: Literal["progress", "needs_input", "needs_review", "result", "error", "done"]
+    event_type: Literal["progress", "reasoning", "needs_input", "needs_review", "result", "error", "done"]
     status: Text
     version_id: Identifier | None = None
     payload: dict[str, Any] = Field(default_factory=dict)

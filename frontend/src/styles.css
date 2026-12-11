@@ -19,6 +19,14 @@ button:disabled { cursor: default; opacity: .55; }
 .details { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
 .details:empty { display: none; }
 .details div { background: #f2f5f4; border-radius: 8px; padding: 8px 11px; }
+.activity { background: #f2f5f4; border: 1px solid #d9e3dd; border-radius: 10px; padding: 10px 14px; margin-bottom: 18px; }
+.activity-running { position: sticky; top: 12px; z-index: 1; border-color: #b9c9bf; }
+.activity h2 { font-size: .9rem; margin: 0 0 3px; }
+.activity p { margin: 0; }
+.activity .muted { margin-top: 4px; }
+.reasoning { margin-top: 8px; border-top: 1px solid #d9e3dd; padding-top: 8px; }
+.reasoning summary { cursor: pointer; font-size: .9rem; }
+.reasoning pre { margin: 6px 0 0; max-height: clamp(110px, 25vh, 240px); overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; font: inherit; font-size: .9rem; }
 dt, .muted, small { color: #52665c; font-size: .86rem; }
 dd { margin: 0; overflow-wrap: anywhere; }
 .question { border: 1px solid #d9e3dd; border-radius: 10px; margin: 14px 0; min-width: 0; }
@@ -27,6 +35,19 @@ legend small { margin-left: 8px; font-weight: normal; }
 .choice { display: inline-flex; gap: 5px; align-items: center; padding: 5px 12px 5px 0; }
 .fields { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr)); gap: 10px 16px; margin-top: 14px; }
 .field { display: grid; gap: 4px; min-width: 0; margin-bottom: 6px; }
+.suggested-field, .suggested-field input { background: #fff8e6; }
+.suggested-field input { border-color: #c49d52; }
+.suggested-label { color: #6e4d14; font-weight: 650; }
+.form-actions { display: flex; align-items: center; gap: 14px; }
 .error { color: #a02734; }
 .plans article { padding: 14px; }
 .plans form { margin-top: 18px; }
+.itinerary { list-style: none; margin: 12px 0; padding: 0; }
+.itinerary li { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 16px; padding: 7px 0; border-top: 1px solid #e1e9e4; }
+.itinerary-time { min-width: 9.25rem; font-variant-numeric: tabular-nums; color: #52665c; }
+.place-input { display: flex; align-items: center; gap: 8px; }
+.place-input input { min-width: 0; flex: 1; }
+.place-input button { white-space: nowrap; }
+.place-options { list-style: none; display: grid; gap: 5px; margin: 0; padding: 0; }
+.place-options button { display: grid; width: 100%; gap: 2px; text-align: left; }
+.plan-summary { line-height: 1.6; }

@@ -53,8 +53,10 @@ def build_graph(checkpointer: BaseCheckpointSaver):
         raise ValueError("需要显式提供 checkpointer，不能无检查点运行人工确认流程")
     graph = StateGraph(TripState, context_schema=nodes.WorkflowContext)
     for name in ("load_context", "interpret_command", "review_request", "load_candidates",
-                 "generate_plans", "save_result", "review_confirmation", "confirm_version"):
+                 "save_result", "review_confirmation", "confirm_version"):
         graph.add_node(name, getattr(nodes, name))
+    # 历史检查点可能已进入这个节点。已有规划结果可直接提交。
+    graph.add_node("generate_plans", nodes.save_result)
     graph.add_edge(START, "load_context")
     graph.add_edge("load_context", "interpret_command")
     graph.add_conditional_edges("interpret_command", route_next_step,
@@ -62,8 +64,8 @@ def build_graph(checkpointer: BaseCheckpointSaver):
     graph.add_conditional_edges("review_request", lambda state:
         "review_request" if state["status"] == "needs_input" else "load_candidates",
         ["review_request", "load_candidates"])
-    graph.add_edge("load_candidates", "generate_plans")
-    graph.add_edge("generate_plans", "save_result")
+    graph.add_edge("load_candidates", "save_result")
+    graph.add_edge("generate_plans", END)
     graph.add_edge("save_result", END)
     graph.add_conditional_edges("review_confirmation", lambda state:
         END if state["status"] == "failed" else "confirm_version", [END, "confirm_version"])

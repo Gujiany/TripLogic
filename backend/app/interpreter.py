@@ -13,7 +13,7 @@ from openai import (APIConnectionError, APIResponseValidationError, APIStatusErr
                     APITimeoutError, AsyncOpenAI, DefaultAsyncHttpx2Client, Timeout)
 from pydantic import Field, ValidationError, model_validator
 
-from .schemas import Contract, QuestionDraft, TripRequest, TripVersion, PlanResult, PlanStatus
+from .schemas import Contract, QuestionDraft, TripRequest
 from .settings import Settings
 
 
@@ -115,28 +115,3 @@ class Interpreter:
                 raise
             # 不修复/猜测无效 JSON，不 eval，不将半截输出当作用户需求。
             raise InterpretationError("model_output_invalid") from None
-
-
-async def extract_command(interpreter: Interpreter, message: str, current: TripRequest,
-                          *, now: datetime) -> ExtractedCommand:
-    return await interpreter.extract(message, current, now=now)
-
-
-async def extract_request_patch(interpreter: Interpreter, message: str, current: TripRequest,
-                                *, now: datetime) -> TripRequest:
-    return (await extract_command(interpreter, message, current, now=now)).patch
-
-
-def explain_result(result: PlanResult, previous: TripVersion | None = None) -> str:
-    """由已计算字段解释，避免二次模型调用杜撰价格；可直接用于审核页面。"""
-    if result.status == PlanStatus.RECOMMENDED:
-        return (f"找到 {len(result.plans)} 个可选择方案；酒店按参考价推荐，完整总价及逐晚政策合规性尚未验证。"
-                "可保存并确认采用安排；确认不代表下单或库存保证，最终房型、含税价与库存以飞猪页面为准。")
-    if result.status == PlanStatus.FEASIBLE:
-        best = result.plans[0]
-        return (f"固定候选中找到 {len(result.plans)} 个可行方案；首选总价 {best.total_cents // 100}"
-                f".{best.total_cents % 100:02d} 元，含已知票价、逐晚房费及市内估价；"
-                "不含餐饮及个人消费。合成数据仅供评审，不代表真实库存或已预订。")
-    reasons = result.missing or result.conflicts or [result.status.value]
-    preserved = " 原版本和确认状态保持不变。" if previous else ""
-    return "本次未生成可提交方案，需处理：" + "、".join(reasons) + "。" + preserved

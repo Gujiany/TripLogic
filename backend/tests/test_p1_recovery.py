@@ -13,6 +13,7 @@ from backend.app.db import open_pool, close_pool, init_schema
 from backend.app.events import create_service
 from backend.app.main import create_app
 from backend.app.settings import Settings
+from backend.evals.p0.runtime_fixtures import FixtureCandidates
 from test_business_workflow import sample
 from test_p1_flow import run, http_client, command, sse_events
 
@@ -39,6 +40,7 @@ async def real_client(settings, user, fail_after_commit=False):
     @asynccontextmanager
     async def factory(config):
         async with create_service(config) as service:
+            service.context.candidates = FixtureCandidates()
             if fail_after_commit:
                 original = service.repository.commit_version
 

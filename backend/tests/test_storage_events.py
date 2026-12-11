@@ -16,6 +16,7 @@ from backend.app.schemas import CreateTrip, Preferences, TripCommand
 from backend.app.settings import Settings
 from backend.app.tracing import Tracing, build_trace_metadata, configure_tracing, redact_trace_payload
 from backend.app.workflow import build_graph
+from backend.evals.p0.runtime_fixtures import FixtureCandidates
 from test_business_workflow import RepositoryStub, sample
 
 
@@ -64,7 +65,8 @@ class ReceiptRepository(RepositoryStub):
 class EventTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.repo = ReceiptRepository(sample()[0])
-        self.service = EventService(self.repo, build_graph(InMemorySaver()), WorkflowContext(self.repo), Tracing())
+        context = WorkflowContext(self.repo, candidates=FixtureCandidates())
+        self.service = EventService(self.repo, build_graph(InMemorySaver()), context, Tracing())
 
     async def execute(self, **command):
         execution = await self.service.prepare_command("u", "trip", TripCommand(**command))
@@ -75,7 +77,7 @@ class EventTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(first[-1].event_type, "done")
         self.assertEqual(first[-2].event_type, "result")
         self.assertEqual(first[-2].status, "ready")
-        self.assertTrue(any(e.node == "generate_plans" for e in first))
+        self.assertTrue(any(e.node == "load_candidates" for e in first))
         again = await self.execute(command_id="g", type="generate")
         self.assertEqual(again[0].version_id, first[-2].version_id)
         self.assertEqual(len(self.repo.commits), 1)
@@ -246,6 +248,7 @@ class PostgresTests(unittest.TestCase):
                             pass
             # 全部连接关闭后重新打开，禁止复用原 graph/saver 证明持久性。
             async with create_service(settings) as second:
+                second.context.candidates = FixtureCandidates()
                 restored = await second.get_trip(user, view.trip_id)
                 self.assertEqual(restored.status, "needs_input")
                 command = TripCommand(command_id="a", type="accept_input",
@@ -258,6 +261,7 @@ class PostgresTests(unittest.TestCase):
                 replayed = [e async for e in execution.events]
                 self.assertEqual(replayed[0].version_id, version_id)
             async with create_service(settings) as third:
+                third.context.candidates = FixtureCandidates()
                 restored = await third.get_trip(user, view.trip_id)
                 self.assertEqual(restored.current_version.version_id, version_id)
                 self.assertEqual(restored.current_version.version, 1)

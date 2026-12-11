@@ -9,7 +9,7 @@ import os
 import sys
 from pathlib import Path
 from contextlib import asynccontextmanager
-from unittest.mock import AsyncMock, Mock
+from unittest.mock import AsyncMock
 
 import httpx
 import pytest
@@ -19,11 +19,11 @@ from backend.app.events import EventService
 from backend.app.interpreter import Interpreter, create_model_client
 from backend.app.main import create_app
 from backend.app.nodes import WorkflowContext
-from backend.app.planner import plan_trip
 from backend.app.schemas import TripView
 from backend.app.settings import Settings
 from backend.app.tracing import Tracing
 from backend.app.workflow import build_graph
+from backend.evals.p0.runtime_fixtures import FixtureCandidates
 from test_business_workflow import DATA, completion, sample, previous_version
 from test_storage_events import ReceiptRepository
 
@@ -64,7 +64,7 @@ class FlowRepository(ReceiptRepository):
 async def flow_client(index=0):
     request, snapshot = sample(index)
     repo = FlowRepository(request)
-    context = WorkflowContext(repo, snapshot_loader=lambda _: snapshot.model_copy(deep=True))
+    context = WorkflowContext(repo, candidates=FixtureCandidates(lambda _: snapshot.model_copy(deep=True)))
     service = EventService(repo, build_graph(InMemorySaver()), context, Tracing())
 
     @asynccontextmanager
@@ -84,11 +84,7 @@ async def flow_client(index=0):
 def test_fixture_cases(index):
     async def scenario():
         expected = DATA["cases"][index]["expected"]
-        request, snapshot = sample(index)
         old = DATA["cases"][index].get("previous")
-        previous = previous_version(request, snapshot, old) if old else None
-        result = plan_trip(request, snapshot, previous)
-        assert result.status.value == expected["status"]
         async with flow_client(index) as (client, repo, service):
             terminal = await command(client, command_id="generate", type="generate")
             if expected["status"] == "needs_input":
@@ -129,6 +125,17 @@ def test_input_review():
     run(scenario())
 
 
+def test_production_without_live_source_does_not_return_fixed_candidates():
+    async def scenario():
+        async with flow_client() as (client, repo, service):
+            service.context.candidates = None
+            terminal = await command(client, command_id="g", type="generate")
+            assert terminal["status"] == "failed"
+            assert terminal["payload"]["result"]["conflicts"] == ["candidate_source_not_configured"]
+            assert not repo.commits
+    run(scenario())
+
+
 @pytest.fixture
 def choice_model_settings():
     return Settings(_env_file=None, model_enabled=True, model_base_url="https://api.deepseek.com",
@@ -148,8 +155,8 @@ def test_first_message_questions_restore_and_validate_before_candidate_loading(c
             ]}
             model.chat.completions.create = AsyncMock(return_value=completion(json.dumps(draft)))
             service.context.interpreter = Interpreter(model, settings)
-            load_snapshot = Mock(wraps=service.context.snapshot_loader)
-            service.context.snapshot_loader = load_snapshot
+            search = AsyncMock(wraps=service.context.candidates.search)
+            service.context.candidates.search = search
             paused = await command(client, command_id="first", type="message", message="周五去杭州开会，当天往返，公司报销")
             assert paused["event_type"] == "needs_input"
             questions = paused["payload"]["questions"]
@@ -181,7 +188,7 @@ def test_first_message_questions_restore_and_validate_before_candidate_loading(c
             assert waiting["event_type"] == "needs_input"
             assert waiting["payload"]["questions"] == []
             assert waiting["payload"]["missing"] == ["work_address"]
-            load_snapshot.assert_not_called()
+            search.assert_not_awaited()
             result = await command(client, command_id="address", type="accept_input",
                                    request_patch={"work_address": "杭州测试会议中心"})
             assert result["status"] == "ready"
@@ -191,7 +198,7 @@ def test_first_message_questions_restore_and_validate_before_candidate_loading(c
             assert saved["budget_cents"] == sample()[0].budget_cents
             assert (await client.get("/preferences")).json() == preferences_before
             model.chat.completions.create.assert_awaited_once()
-            load_snapshot.assert_called_once()
+            search.assert_awaited_once()
     run(scenario())
 
 
@@ -251,4 +258,4 @@ def test_configuration_template(monkeypatch):
     assert settings.database_url is None
     assert settings.model_enabled is False
     assert settings.tracing_enabled is False
-    assert settings.candidate_mode == "synthetic"
+    assert settings.candidate_mode == "disabled"

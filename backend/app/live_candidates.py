@@ -151,6 +151,25 @@ class SearchCalls:
             return []
         return [HotelCandidate.model_validate(row) for row in data.get("hotels", [])]
 
+    async def recheck_hotel(self, hotel, city):
+        fresh = await self.hotels(hotel.search_city or city, hotel.checkin, hotel.checkout, keyword=hotel.name)
+        current = next((item for item in fresh if item.provider_id == hotel.provider_id), None)
+        status = "changed" if current and (current.reference_price_cents, current.address) != (
+            hotel.reference_price_cents, hotel.address) else "unverified"
+        kind, url = "none", None
+        if status != "changed":
+            if (current and current.booking_url and current.booking_kind == "candidate"
+                    and current.recheck_status == "verified" and current.room_id == hotel.room_id
+                    and current.quote_id == hotel.quote_id and current.checkin == hotel.checkin
+                    and current.checkout == hotel.checkout):
+                kind, url, status = "candidate", current.booking_url, "verified"
+            else:
+                entry = next((item for item in (current, hotel) if item and item.booking_kind == "entry" and item.booking_url), None)
+                if entry:
+                    kind, url = "entry", entry.booking_url
+        return BookingCheck(candidate_id=hotel.id, label=hotel.name or hotel.room, status=status,
+                            booking_url=url, booking_kind=kind)
+
     async def flight_evidence(self, ticket):
         rows = await self.call("variflight__flightHappinessIndex", fnum=ticket.number,
                                date=str(ticket.depart.date()), dep=ticket.from_code, arr=ticket.to_code)
@@ -178,27 +197,41 @@ class LiveCandidates:
     def __init__(self, settings, client, *, open_catalog=open_mcp_tools, react=run_travel_query):
         self.settings, self.client, self.open_catalog, self.react = settings, client, open_catalog, react
 
-    async def _transport(self, calls, request, prefs, now):
+    async def _transport(self, calls, request, prefs, now, *, can_search_hotel):
         _, origin = await calls.geocode(request.origin, "")
         _, home = await calls.geocode(request.return_to, "")
         destination = _city(request.destination)
         if not origin or not home or not destination:
             return []
         first, last = request.work_slots[0], request.work_slots[-1]
+        caps = [cap for cap in (request.hotel_cap_cents, request.policy.hotel_cap_cents) if cap is not None]
         task = {"出发城市": origin, "目的城市": destination, "返回城市": home,
+                "工作地点": request.work_address,
                 "去程可出发日期": str(request.earliest_departure.date()), "最晚到会日期": str(first.start.date()),
                 "回程工作结束日期": str(last.end.date()), "最晚返回日期": str(request.latest_return.date()),
-                "偏好": prefs.model_dump(mode="json"), "预算分": request.budget_cents}
+                "偏好": prefs.model_dump(mode="json"), "预算分": request.budget_cents,
+                "酒店参考价上限分": min(caps, default=None)}
         instruction = ('查询去程和回程交通。铁路使用出发到达城市中文名；航班报价使用城市 IATA 三字码。'
-                       '先查工作当天，允许提前出发且可能需要时补查最早可出发日期。' + json.dumps(task, ensure_ascii=False))
+                       '先查工作当天，允许提前出发且可能需要时补查最早可出发日期。'
+                       '取得交通结果后，可根据实际到达日期和工作安排查询酒店。'
+                       '需估算接驳时，取实际到达站、酒店地址或工作地点查坐标，再查询驾车路线。'
+                       + json.dumps(task, ensure_ascii=False))
+        allowed_tools = {RAIL, AIR, "amap__maps_geo", "amap__maps_direction_driving"}
+        if can_search_hotel:
+            allowed_tools.add(HOTEL)
         found = await self.react(self.client, self.settings.model_name, calls.catalog, instruction, now=now,
-                                 same_day=prefs.stay == "same_day", max_calls=6, allowed_tools={RAIL, AIR},
+                                 same_day=prefs.stay == "same_day", max_calls=8, allowed_tools=allowed_tools,
                                  keep_partial=True)
         calls.remaining -= len(found.observations)
         tickets = {}
         for observation in found.observations:
             rows = observation.result.get("data")
-            if observation.name not in (RAIL, AIR) or not observation.result.get("ok") or not isinstance(rows, list):
+            if not observation.result.get("ok"):
+                continue
+            if observation.name not in (RAIL, AIR):
+                calls.cache[observation.name, json.dumps(observation.arguments, sort_keys=True)] = rows
+                continue
+            if not isinstance(rows, list):
                 continue
             for direction, start, end in (("outbound", origin, destination), ("return", destination, home)):
                 if observation.name == RAIL and (_city(observation.arguments.get("from_city")),
@@ -242,7 +275,7 @@ class LiveCandidates:
             selected = next(plan for plan in previous.result.plans if plan.id == previous.selected_plan_id)
             candidates = [ticket for ticket in previous.snapshot.transport if ticket.id in selected.transport_ids]
         else:
-            candidates = await self._transport(calls, request, prefs, now)
+            candidates = await self._transport(calls, request, prefs, now, can_search_hotel=can_search_hotel)
         candidates = list({ticket.id: ticket for ticket in [*candidates, *prior_items]}.values())
         if hotel_only:
             snapshot.routes = previous.snapshot.routes.copy()
@@ -250,7 +283,23 @@ class LiveCandidates:
         cap = min(caps, default=None)
         locked_hotel = next((hotel for hotel in previous.snapshot.hotels if hotel.id in request.locked_ids), None) if previous_live else None
         last_day = request.work_slots[-1].end.date()
-        plans, conflicts, checked = {}, set(), set()
+        plans, conflicts, checked, missing_routes = {}, set(), set(), set()
+
+        async def enrich(legs):
+            for leg, _ in legs:
+                key = route_key(leg)
+                if key in missing_routes:
+                    return False
+                if key not in snapshot.routes:
+                    route = await calls.route(leg)
+                    if route is None:
+                        missing_routes.add(key)
+                        conflicts.add("missing_routes")
+                        if calls.remaining <= 0:
+                            conflicts.add("query_budget_reached")
+                        return False
+                    snapshot.routes[key] = route
+            return True
 
         def rank(ticket):
             duration = ticket.arrive - ticket.depart
@@ -304,6 +353,9 @@ class LiveCandidates:
                     conflicts.add("reimbursement_cap")
                     continue
                 arrival_day = (out.arrive + timedelta(minutes=getattr(request.buffers, out.mode + "_exit"))).date()
+                common = travel_legs(request, out, back, None)
+                if not await enrich(common[name] for name in ("depart", "back", "home")):
+                    continue
                 if arrival_day < last_day:
                     choices = ([locked_hotel] if locked_hotel else
                                await calls.hotels(request.destination, arrival_day, last_day, cap=cap,
@@ -324,14 +376,8 @@ class LiveCandidates:
                     if key in checked:
                         continue
                     checked.add(key)
-                    if calls.remaining <= 0:
-                        conflicts.add("query_budget_reached")
-                    for leg, _ in travel_legs(request, out, back, hotel).values():
-                        leg_id = route_key(leg)
-                        if leg_id not in snapshot.routes:
-                            route = await calls.route(leg)
-                            if route:
-                                snapshot.routes[leg_id] = route
+                    if not await enrich(travel_legs(request, out, back, hotel).values()):
+                        continue
                     plan, conflict = check_live_combination(request, snapshot, out, back, hotel, previous)
                     if plan:
                         plans[plan.id] = plan
@@ -385,20 +431,5 @@ class LiveCandidates:
                     status=status, booking_url=booking_url if status not in ("changed", "unavailable") else None,
                     booking_kind="entry" if booking_url and status not in ("changed", "unavailable") else "none"))
             if hotel:
-                fresh = await calls.hotels(hotel.search_city or version.request.destination, hotel.checkin,
-                                           hotel.checkout, keyword=hotel.name)
-                current = next((item for item in fresh if item.provider_id == hotel.provider_id), None)
-                status = "changed" if current and (current.reference_price_cents, current.address) != (
-                    hotel.reference_price_cents, hotel.address) else "unverified"
-                kind, url = "none", None
-                if current and status != "changed" and current.booking_url and current.booking_kind == "candidate" and (
-                        current.recheck_status == "verified" and current.room_id == hotel.room_id and current.quote_id == hotel.quote_id
-                        and current.checkin == hotel.checkin and current.checkout == hotel.checkout):
-                    kind, url, status = "candidate", current.booking_url, "verified"
-                elif status != "changed":
-                    entry = next((item for item in (current, hotel) if item and item.booking_kind == "entry" and item.booking_url), None)
-                    if entry:
-                        kind, url = "entry", entry.booking_url
-                checks.append(BookingCheck(candidate_id=hotel.id, label=hotel.name or hotel.room, status=status,
-                    booking_url=url, booking_kind=kind))
+                checks.append(await calls.recheck_hotel(hotel, version.request.destination))
         return BookingOptions(version_id=version.version_id, plan_id=plan.id, items=checks)

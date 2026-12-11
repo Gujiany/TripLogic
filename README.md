@@ -4,24 +4,13 @@
 
 ## 当前状态
 
-**P0 已于 2026-12-06 完成，并由用户确认验收。P1 已实现入口、工作流、存储与事件接线；真实 PostgreSQL 恢复和 LangSmith 在线验收待配置后执行，P1 尚未整体验收。**
-
-| 项目 | 状态与证据 |
-| --- | --- |
-| 验收契约 | 已明确字段、费用口径、到会／进站缓冲、偏好覆盖、锁定及版本规则 |
-| 固定评测 | fixture-v1，11/11 场景及边界探针通过；当天往返 ¥300、跨日高铁与酒店 ¥1,970 均已复现 |
-| 飞常准真实查询 | 用户执行火车查询并提供输出，isError=false，返回车次、站点、时间、座席价格及余票字段 |
-| 高德真实查询 | 用户执行地理编码并提供输出，isError=false，返回行政区与坐标 |
-| 酒店 | 使用固定产品、地址和逐晚价格；合成样本明确标记，不承诺真实库存或预订 |
-| 后续验收 | 机票报价、市内路线及费用、实际计费／额度、余票编码、有效期和预订深链留到 P2 |
-
-真实接口的通过结论来自用户执行及对返回片段的复核；本轮文档更新未重新调用接口。完整契约、数据规范与证据见 [P0 验收记录](backend/evals/p0/README.md)，阶段任务与验收表见 [TODO.md](TODO.md)，三屏交互草图见 [frontend/wireframes.html](frontend/wireframes.html)。
+新版支持首轮选择题、PostgreSQL 恢复、真实交通和住宿规划、酒店预算修改及方案确认。飞常准、高德和飞猪共用 MCP 调度。P0 固定样本用于离线验证；LangSmith 在线验收及部分供应商实时能力单独记录。见 [P2.5 验收](TODO.md#p25--清理与切换验收)和 [P0 验收记录](backend/evals/p0/README.md)。
 
 ## 数据源与规划规则
 
-- **跨城交通**：[飞常准 Tripmatch MCP](https://ai.variflight.com/zh/docs/tripmatch)，负责高铁与机票。当前真实验证通过的是火车查询。
-- **地点与市内接驳**：[高德 MCP](https://lbs.amap.com/api/mcp-server/summary)，负责地点定位与路线查询。当前真实验证通过的是地理编码。
-- **酒店**：采用固定数据，逐晚计费，保留来源标记；生产固定酒店数据后续与评测场景分开维护。
+- 飞常准负责高铁和机票。已实测高铁行程及单次航班报价。 [飞常准 Tripmatch MCP](https://ai.variflight.com/zh/docs/tripmatch)
+- 高德负责地理编码和市内接驳。真实规划使用驾车估时，缺失费用标为待核实。 [高德 MCP](https://lbs.amap.com/api/mcp-server/summary)
+- 飞猪通过进程内 MCP 提供酒店搜索。结果保留参考展示价，逐晚含税价和房型库存待核实。 [FlyAI 酒店搜索](https://github.com/alibaba-flyai/flyai-skill/blob/main/skills/flyai/references/search-hotel.md)
 
 规划时先检查时间、缓冲、硬预算、政策和锁定项，再按软偏好排序。未知费用保留为未知，不能当作零；未知总价不能判定满足硬预算。修改通过整体验证后生成新版本，失败保留原方案。合成数据及实时查询均不代表已经预订。
 
@@ -39,6 +28,7 @@ TripLogic/
 │   └── evals/p0/
 │       ├── README.md           # 契约、数据规范及接口验收记录
 │       ├── fixtures.json       # 固定合成候选、场景与预期断言
+│       ├── runtime_fixtures.py # 仅供离线工作流测试加载候选
 │       └── verify.py           # 离线参考判定与断言
 ├── frontend/
 │   └── wireframes.html         # P0 HTML 草图
@@ -46,7 +36,7 @@ TripLogic/
 └── TODO.md
 ```
 
-目录中仍有旧版 CLI、AgentScope 代码与根目录依赖文件。新版使用 `backend/` 中的环境和依赖，旧版说明及历史指标可查 Git 历史。`frontend/` 提供首轮输入和需求补齐界面；FastAPI 入口与工作流见下文。
+新版使用 `backend/` 中的环境和依赖。旧版 CLI、AgentScope 和根目录依赖已退役，旧版可从本地标签 `pre-p2.5-legacy-retirement` 检出。政策原文与个人记忆仍保存在原路径，核对后的副本在本地忽略目录 `tmp/p2-legacy-backup.zip`。`frontend/` 提供首轮输入、需求补齐、方案比较和确认入口。
 
 ### 首轮需求补齐（P2.1）
 
@@ -156,12 +146,12 @@ AMAP_MAPS_API_KEY=填入高德Web服务Key
 | --- | --- |
 | `workflow.py` | `TripState`、`build_graph(checkpointer)`、`start_trip()`、`resume_trip()`；显式状态图与人工暂停恢复 |
 | `nodes.py` | 七个业务节点、`WorkflowContext`、`TripRepository` 协议；通过 Runtime 注入服务，避免凭据和连接进入检查点 |
-| `interpreter.py` | `Interpreter`、`extract_command()`、`extract_request_patch()`、`explain_result()`；DeepSeek JSON 抽取及基于计算结果的解释 |
+| `interpreter.py` | `Interpreter.extract()`，负责 DeepSeek JSON 抽取 |
 | `preferences.py` | `merge_preferences()`、`validate_preference_patch()`；保留未提交、null、any 的差别，不写长期偏好 |
-| `candidates.py` | `load_fixed_snapshot()`、`match_snapshot()`、`select_affected_candidates()`；仅读固定候选，酒店调整复用交通，检查锁定内容 |
-| `planner.py` | `validate_request()`、`enumerate_plans()`、`check_constraints()`、`calculate_costs()`、`rank_plans()`、`plan_trip()`；独立规则规划 |
+| `live_candidates.py` | 查询真实候选，酒店调整复用锁定车票。离线工作流测试从 `backend/evals/p0/runtime_fixtures.py` 注入固定候选 |
+| `live_planner.py` | 校验真实候选的接驳、费用和锁定约束，按当次倾向精选方案 |
 
-图执行路径为 `load_context → interpret_command → review_request → load_candidates → generate_plans → save_result`，确认命令从解释节点转入 `confirm_version`。缺信息或自然语言抽取结果使用 `interrupt()` 暂停；`resume_trip(answer=accept_input命令)` 使用相同 thread_id 和 `Command(resume=...)` 继续。补充不足时经条件边再次暂停。失败节点用 `resume_trip(answer=None)` 重试，不重新解释旧命令。
+新行程路径为 `load_context → interpret_command → review_request → load_candidates → save_result`。旧检查点若已停在 `generate_plans`，恢复时直接提交已有结果。真实方案确认会先复查供应商。缺信息或自然语言抽取结果使用 `interrupt()` 暂停，`resume_trip(answer=accept_input命令)` 使用相同 thread_id 和 `Command(resume=...)` 继续。补充不足时再次暂停。失败节点用 `resume_trip(answer=None)` 重试。
 
 `build_graph()` 必须显式传入检查点实现，调用时用 `context=WorkflowContext(repository=..., interpreter=...)` 注入依赖。首次执行使用 `start_trip()`，传用户、行程、会话 ID 和 `TripCommand`。已有暂停任务拒绝新命令；同会话的并发互斥和所有权最终仍需由第三步数据库/服务执行。读取当前版本、提交、确认均通过仓库协议，失败规划不写新版本；提交成功但检查点未保存时，仓库须按 `(trip_id, command_id)` 幂等重放。
 
@@ -243,7 +233,6 @@ AMAP_MAPS_API_KEY=填入高德Web服务Key
 | `backend/test_transport_apis.py` | 飞常准/高德 MCP SDK 的 HTTP 传输客户端 |
 | `backend/app/interpreter.py` 的 DefaultAsyncHttpx2Client | OpenAI SDK 导出的传输适配器，仅配置禁用重定向，无手写模型请求 |
 | 依赖清单 | SDK、MCP、LangGraph/LangSmith 仍依赖 HTTPX/HTTPX2 及相关传输包 |
-| `.claude/skills/query-info/script/agent.py`、`tests/test_information_query_agent.py` | 旧版天气查询与说明，按既定 P4 退役，不属于模型调用 |
 
 官方依据：[DeepSeek 兼容 SDK 示例](https://api-docs.deepseek.com/)、[OpenAI SDK 异步、重试和资源管理](https://github.com/openai/openai-python)。
 
@@ -251,13 +240,13 @@ AMAP_MAPS_API_KEY=填入高德Web服务Key
 
 ## FlyAI 酒店接入（2026-12-10）
 
-酒店查询已接入官方 `@fly-ai/flyai-cli@1.0.16`，由 Python 异步业务调用。真实 Key 仅放本地 `backend/.env` 的 `FLYAI_API_KEY`；`TRIPLOGIC_HOTEL_PROVIDER=flyai` 启用，默认 `synthetic` 保留原离线回归。需要 Node.js 18 或以上；在 backend 目录执行 `npm ci --ignore-scripts` 安装锁定依赖，或从根目录执行 `npm --prefix backend ci --ignore-scripts`。客户端启动不搜索酒店；命令取消或超时终止查询进程，Key 仅通过子进程环境传递，不进入命令行、日志或检查点。
+酒店查询使用官方 `@fly-ai/flyai-cli@1.0.16`。在本地 `backend/.env` 配置 `FLYAI_API_KEY`，按下文启用真实候选查询。需要 Node.js 18 或以上；从根目录执行 `npm --prefix backend ci --ignore-scripts` 安装锁定依赖。命令取消或超时会终止查询进程。Key 仅通过子进程环境传递。
 
 本次首先接通酒店供应商，交通与路线仍为原 fixture-v1 范围，不能宣称任意城市的真实行程能力。酒店模式与 `TRIPLOGIC_CANDIDATE_MODE=synthetic` 分开配置；组合候选标记为 mixed。修改酒店上限时先复用原交通，再按住宿区间查询酒店；锁定酒店时保留产品，不搜索替代酒店。不同酒店的真实接驳尚未接入，原样本酒店路线会移除，结果明确为 `data_unavailable`，不会用样本通勤冒充真实路线。
 
 真实返回目前为酒店搜索列表：保留酒店 ID、地址、参考价、查询时间和链接；未返回房型／报价 ID、逐晚含税价、库存、接待时段或报价有效期。不把参考价填成逐晚价格，不平均分配全程价，不默认真实酒店 14 点入住／12 点退房。`router.feizhu.com` 的供应商返回链接保留为需重新核对的普通入口，未验证为带日期及房型的候选深链。
 
-酒店确认已调整为用户确认采用行程安排，不以酒店验价或库存验证作为前置条件，也不自动重复调用酒店搜索。手动 `--recheck` 仅对比搜索信息，仍不生成房型报价／库存 verified 结果。真实交通整体为 live 的确认限制仍保留，等待其独立接入。
+用户确认采用的是行程安排。当前手动 `--recheck` 与真实行程共用 MCP 酒店复查，飞猪参考价和房型库存的状态按接口证据展示。
 
 当交通、路线与已知硬约束可检查、酒店具备参考价时，规划器可返回 `recommended`，保存和确认方式与已有方案相同；确认不表示已预订或库存保证。`total_cents` 继续为 null，保留未知费用和 warnings，不能据此宣称满足总预算或逐晚政策。参考价不乘晚数伪造完整房费；成本排序区分完整总价和酒店参考价，时间／通勤排序使用实际指标。缺交通费用、路线、已知超预算、锁定冲突仍按原规则处理；政策本身未提供仍保留原核对流程。
 
@@ -286,9 +275,9 @@ AMAP_MAPS_API_KEY=填入高德Web服务Key
 
 ### 真实行程规划与预订入口（P2.3）
 
-要从行程 API 或 React 页面查询真实候选，在本地 `backend/.env` 启用 `TRIPLOGIC_CANDIDATE_MODE=live` 和 `TRIPLOGIC_MODEL_ENABLED=true`，填写模型、飞常准和高德配置；住宿查询还需 `FLYAI_API_KEY` 及已安装的官方 CLI。默认 `synthetic` 用于原有固定回归。
+要从行程 API 或 React 页面查询真实候选，在本地 `backend/.env` 启用 `TRIPLOGIC_CANDIDATE_MODE=live` 和 `TRIPLOGIC_MODEL_ENABLED=true`，填写模型、飞常准和高德配置。住宿查询还需 `FLYAI_API_KEY` 及已安装的官方 CLI。默认 `disabled` 关闭供应商查询，旧配置值 `synthetic` 也按关闭处理。固定候选通过 P0 回归入口运行。
 
-ReAct 先查询去返交通。规划器依次检查首批和扩展批候选，按实际方向缓存站点和酒店接驳，每次规划限制在 36 次工具调用内；结果最多展示 3 个有明显取舍差异的方案。完整费用未知时保留已知小计、供应商参考价和待核实原因。航班在相关偏好下查询飞常准准点率或舱位舒适度，缺少准点数据时使用到会余量。高德驾车路线为查询时估算；无车费时保留未知。飞猪参考展示价可以用于筛选，但仍需核对逐晚含税价格。
+ReAct 根据需求选用交通、酒店和地图工具，代码复用查询结果并校验候选。规划器依次检查首批和扩展批候选，按实际方向缓存站点和酒店接驳。每次规划限制在 36 次工具调用内，结果最多展示 3 个有明显取舍差异的方案。完整费用未知时保留已知小计、供应商参考价和待核实原因。航班在相关偏好下查询飞常准准点率或舱位舒适度，缺少准点数据时使用到会余量。高德驾车路线为查询时估算，缺失车费标为待核实。飞猪参考展示价用于筛选，逐晚含税价格待核实。
 
 选择方案后可确认采用。真实确认会先复查交通和酒店，确认提交与复查使用独立检查点。点击「复查并查看预订入口」再次检查所选版本，并区分普通入口和已验证候选深链。目前真实来源只验证了铁路 12306 普通入口和飞猪普通入口，机票没有可用深链。酒店降价重排仅刷新受影响的酒店及接驳，锁定车票原样保留。失败时仍显示原版本与原确认状态。
 
@@ -305,7 +294,7 @@ ReAct 先查询去返交通。规划器依次检查首批和扩展批候选，�
 | 已保存行程与版本 | trip_id + 版本 | PostgreSQL trips / trip_versions |
 | 可重新获取的候选 | 查询参数 | 首期按需查询；重复查询成本明显后再加 Redis TTL 缓存 |
 
-当前 `fixtures.json` 属于 P0 评测资产，包含测试输入、候选和预期结果，不承担上述运行时持久化。P1 用固定候选跑通创建、补齐、生成、修改、确认、SSE 进度与重启恢复；P2 再接入和验收真实交通候选。完整实施顺序以 [TODO.md](TODO.md) 为准。
+`fixtures.json` 是 P0 评测资产，包含测试输入、候选和预期结果。离线工作流测试使用 `runtime_fixtures.py` 将 P0 判定器结果转成行程契约。生产服务通过 MCP 查询新候选，历史版本按已保存快照显示。完整实施顺序见 [TODO.md](TODO.md)。
 
 ## 许可证
 

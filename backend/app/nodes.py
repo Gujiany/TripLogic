@@ -5,7 +5,6 @@ review_request 在 interrupt 前没有持久化副作用；恢复时节点会从
 """
 from __future__ import annotations
 
-from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime
 from typing import TYPE_CHECKING, Protocol
@@ -16,13 +15,10 @@ from langgraph.types import interrupt
 from pydantic import ValidationError
 
 from .api import ServiceError
-from .candidates import CandidateUnavailable, match_snapshot, load_snapshot
-from .interpreter import Interpreter, explain_result, extract_command
-from .live_candidates import LiveCandidates
+from .interpreter import Interpreter
 from .mcp_tools import MCPSetupError
-from .planner import plan_trip
 from .react import ReActError
-from .schemas import (CandidateSnapshot, CommandType, PlanResult, PlanStatus, Preferences,
+from .schemas import (BookingOptions, CandidateSnapshot, CommandType, PlanResult, PlanStatus, Preferences,
                       QuestionDraft, QuestionOption, TripCommand, TripQuestion,
                       TripRequest, TripVersion, TripView)
 
@@ -44,13 +40,17 @@ class TripRepository(Protocol):
                               plan_id: str, command_id: str) -> TripVersion: ...
 
 
+class CandidateProvider(Protocol):
+    async def search(self, request: TripRequest, *, previous: TripVersion | None,
+                     changed_fields: set[str], now: datetime) -> tuple[CandidateSnapshot | None, PlanResult]: ...
+    async def booking_options(self, version: TripVersion, plan_id: str, now: datetime) -> BookingOptions: ...
+
+
 @dataclass
 class WorkflowContext:
     repository: TripRepository
     interpreter: Interpreter | None = None
-    snapshot_loader: Callable[[TripRequest], CandidateSnapshot] = match_snapshot
-    hotel_provider: object | None = None
-    live_candidates: LiveCandidates | None = None
+    candidates: CandidateProvider | None = None
 
 
 QUESTION_OPTIONS = {
@@ -128,7 +128,7 @@ async def interpret_command(state: TripState, runtime: Runtime[WorkflowContext])
     if command.message:
         if runtime.context.interpreter is None:
             raise ServiceError(503, "model_not_configured", "自然语言抽取服务尚未配置")
-        extracted = await extract_command(runtime.context.interpreter, command.message, request,
+        extracted = await runtime.context.interpreter.extract(command.message, request,
                                            now=datetime.fromisoformat(state["started_at"]))
         patch, review, clarifications = extracted.patch, True, extracted.clarifications
         if extracted.lock_transport:
@@ -215,41 +215,30 @@ def review_request(state: TripState) -> dict:
 
 
 async def load_candidates(state: TripState, runtime: Runtime[WorkflowContext]) -> dict:
+    provider = runtime.context.candidates
+    if provider is None:
+        result = PlanResult(status=PlanStatus.DATA_UNAVAILABLE, conflicts=["candidate_source_not_configured"],
+                            explanation="真实候选查询尚未启用。")
+        return {"snapshot": None, "result": result.model_dump(mode="json")}
     request = TripRequest.model_validate(state["request"])
     previous = TripVersion.model_validate(state["previous_version"]) if state.get("previous_version") else None
-    if runtime.context.live_candidates is not None:
-        try:
-            snapshot, result = await runtime.context.live_candidates.search(
-                request, previous=previous, changed_fields=set(state["changed_fields"]),
-                now=datetime.fromisoformat(state["started_at"]))
-            return {"snapshot": snapshot.model_dump(mode="json"), "result": result.model_dump(mode="json")}
-        except (MCPSetupError, ReActError, ExceptionGroup, TimeoutError, ValidationError):
-            result = PlanResult(status=PlanStatus.DATA_UNAVAILABLE, conflicts=["live_query_failed"],
-                                explanation="本次真实查询未能完成，请稍后重试。")
-            return {"snapshot": None, "result": result.model_dump(mode="json")}
     try:
-        snapshot = await load_snapshot(request,
-            previous=previous,
-            changed_fields=set(state["changed_fields"]), hotel_provider=runtime.context.hotel_provider,
-            snapshot_loader=runtime.context.snapshot_loader)
-    except CandidateUnavailable as exc:
-        result = PlanResult(status=PlanStatus.DATA_UNAVAILABLE, conflicts=[str(exc)])
-        return {"result": result.model_dump(mode="json"), "snapshot": None}
-    return {"snapshot": snapshot.model_dump(mode="json")}
-
-
-def generate_plans(state: TripState) -> dict:
-    if state.get("result") is not None:
-        return {}
-    previous = TripVersion.model_validate(state["previous_version"]) if state.get("previous_version") else None
-    result = plan_trip(TripRequest.model_validate(state["request"]),
-                       CandidateSnapshot.model_validate(state["snapshot"]), previous,
-                       now=datetime.fromisoformat(state["started_at"]))
-    result.explanation = explain_result(result, previous)
-    return {"result": result.model_dump(mode="json")}
+        snapshot, result = await provider.search(request, previous=previous,
+            changed_fields=set(state["changed_fields"]), now=datetime.fromisoformat(state["started_at"]))
+    except (MCPSetupError, ReActError, ExceptionGroup, TimeoutError, ValidationError):
+        snapshot = None
+        result = PlanResult(status=PlanStatus.DATA_UNAVAILABLE, conflicts=["live_query_failed"],
+                            explanation="本次真实查询未能完成，请稍后重试。")
+    return {"snapshot": snapshot.model_dump(mode="json") if snapshot else None,
+            "result": result.model_dump(mode="json")}
 
 
 async def save_result(state: TripState, runtime: Runtime[WorkflowContext]) -> dict:
+    if state.get("result") is None:
+        # 旧检查点可能停在固定候选查询之后，需要重新发起真实查询。
+        result = PlanResult(status=PlanStatus.DATA_UNAVAILABLE, conflicts=["retired_candidate_source"],
+                            explanation="旧固定候选入口已退役，请重新查询。")
+        return {"status": "failed", "result": result.model_dump(mode="json")}
     result = PlanResult.model_validate(state["result"])
     if result.status not in (PlanStatus.FEASIBLE, PlanStatus.RECOMMENDED):
         # 失败只在检查点留本次结果，绝不提交版本或撤销旧确认。
@@ -274,10 +263,10 @@ async def review_confirmation(state: TripState, runtime: Runtime[WorkflowContext
     version = TripVersion.model_validate(state["previous_version"])
     if command.plan_id not in {p.id for p in version.result.plans}:
         raise ServiceError(409, "plan_not_in_version", "方案不属于当前版本")
-    if runtime.context.live_candidates is None:
+    if runtime.context.candidates is None:
         raise ServiceError(409, "live_confirmation_not_supported", "真实候选须通过供应商复查")
     try:
-        booking = await runtime.context.live_candidates.booking_options(
+        booking = await runtime.context.candidates.booking_options(
             version, command.plan_id, datetime.fromisoformat(state["started_at"]))
     except (MCPSetupError, ExceptionGroup, TimeoutError, ValidationError):
         booking = None

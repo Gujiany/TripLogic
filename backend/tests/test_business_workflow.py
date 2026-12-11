@@ -12,17 +12,17 @@ from pathlib import Path
 from openai import APIConnectionError, APIResponseValidationError, APIStatusError, APITimeoutError
 from openai.types.chat import ChatCompletion
 from langgraph.checkpoint.memory import InMemorySaver
+from langgraph.graph import END, START, StateGraph
 
 from backend.app.api import ServiceError
-from backend.app.candidates import CandidateUnavailable, load_fixed_snapshot, match_snapshot
 from backend.app.interpreter import ExtractedCommand, InterpretationError, Interpreter, create_model_client
 from backend.app.nodes import WorkflowContext
-from backend.app.planner import plan_trip
 from backend.app.preferences import merge_preferences
 from backend.app.schemas import (CandidateSnapshot, PlanResult, PlanStatus, Preferences,
                                  TripCommand, TripRequest, TripVersion, TripView)
 from backend.app.settings import Settings
-from backend.app.workflow import build_graph, resume_trip, start_trip
+from backend.app.workflow import TripState, build_graph, resume_trip, start_trip
+from backend.evals.p0.runtime_fixtures import CandidateUnavailable, FixtureCandidates, match_snapshot, plan_trip
 from backend.evals.p0.verify import resolve
 
 DATA = json.loads((Path(__file__).parents[1] / "evals/p0/fixtures.json").read_text("utf-8"))
@@ -184,7 +184,7 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
     async def setup_graph(self, request=None):
         request = request or sample()[0]
         self.repository = RepositoryStub(request)
-        self.context = WorkflowContext(self.repository)
+        self.context = WorkflowContext(self.repository, candidates=FixtureCandidates())
         self.saver = InMemorySaver()
         self.graph = build_graph(self.saver)
 
@@ -229,6 +229,30 @@ class WorkflowTests(unittest.IsolatedAsyncioTestCase):
             "work_address": "杭州测试会议中心", "work_slots": sample()[0].model_dump(mode="json")["work_slots"]})
         resumed = await resume_trip(self.graph, self.context, user_id="u", trip_id="trip", thread_id="t", answer=answer)
         self.assertEqual(resumed["status"], "ready")
+
+    async def test_checkpoint_from_legacy_planning_node_is_recoverable(self):
+        request, snapshot = sample()
+        await self.setup_graph(request)
+        legacy = StateGraph(TripState)
+        legacy.add_node("load_candidates", lambda _: {})
+        legacy.add_node("generate_plans", lambda _: {})
+        legacy.add_edge(START, "load_candidates")
+        legacy.add_edge("load_candidates", "generate_plans")
+        legacy.add_edge("generate_plans", END)
+        old_graph = legacy.compile(checkpointer=self.saver)
+        config = {"configurable": {"thread_id": "t"}}
+        await old_graph.aupdate_state(config, {
+            "user_id": "u", "trip_id": "trip", "thread_id": "t", "run_id": "old",
+            "started_at": DATA["queried_at"],
+            "command": TripCommand(command_id="saved-query", type="generate").model_dump(mode="json"),
+            "request": request.model_dump(mode="json"), "snapshot": snapshot.model_dump(mode="json"),
+            "result": plan_trip(request, snapshot).model_dump(mode="json"),
+        }, as_node="load_candidates")
+        self.assertEqual((await self.graph.aget_state(config)).next, ("generate_plans",))
+        self.context.candidates = None
+        result = await resume_trip(self.graph, self.context, user_id="u", trip_id="trip", thread_id="t")
+        self.assertEqual(result["status"], "ready")
+        self.assertEqual(len(self.repository.commits), 1)
 
     async def test_partial_answer_interrupts_again(self):
         request = sample()[0]

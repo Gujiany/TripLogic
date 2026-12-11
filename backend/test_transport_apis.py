@@ -11,8 +11,9 @@ if not __package__:
     sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 from backend.app.interpreter import InterpretationError, create_model_client
+from backend.app.live_candidates import SearchCalls
 from backend.app.mcp_tools import MCPSetupError, open_mcp_tools
-from backend.app.providers import BEIJING, open_flyai
+from backend.app.providers import BEIJING
 from backend.app.react import ReActError, run_travel_query
 from backend.app.schemas import HotelCandidate
 from backend.app.settings import Settings
@@ -46,6 +47,10 @@ async def run_probe(args, settings: Settings) -> int:
             parameters["max_price_cents"] = args.max_price * 100
     async with open_mcp_tools(settings, (provider,)) as catalog:
         result = await catalog.call(f"{provider}__{name}", parameters)
+        if result["ok"] and provider == "flyai":
+            hotels = [HotelCandidate.model_validate(item) for item in result["data"]["hotels"]]
+            recheck = (await SearchCalls(catalog, datetime.now(BEIJING)).recheck_hotel(hotels[0], args.city)
+                       if args.recheck and hotels else None)
     if not result["ok"]:
         print(f"{name}: {result['error']}")
         return 1
@@ -54,15 +59,12 @@ async def run_probe(args, settings: Settings) -> int:
         print(json.dumps(result["data"], ensure_ascii=False, indent=2))
         return 0
 
-    hotels = [HotelCandidate.model_validate(item) for item in result["data"]["hotels"]]
     print(f"FlyAI MCP：{len(hotels)} 个酒店；展示价仅供参考")
     print("provider_ids:", [h.provider_id for h in hotels])
     print("reference_price_count:", sum(h.reference_price_cents is not None for h in hotels))
     print("entry_link_count:", sum(h.booking_url is not None for h in hotels))
-    if args.recheck and hotels:
-        async with open_flyai(settings) as flyai:
-            evidence = await flyai.recheck_hotel(hotels[0])
-        print("recheck:", evidence.status, evidence.reasons)
+    if recheck:
+        print("recheck:", recheck.status, recheck.booking_kind)
     return 0
 
 

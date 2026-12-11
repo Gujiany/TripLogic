@@ -221,13 +221,6 @@ class RouteCandidate(Contract):
     queried_at: BeijingTime | None = None
 
 
-class HotelRecheck(Contract):
-    hotel_id: Identifier
-    status: Literal["unverified", "changed", "unavailable", "verified"]
-    reasons: list[Text] = Field(default_factory=list)
-    checked_at: BeijingTime
-
-
 class CandidateSnapshot(Contract):
     snapshot_id: Identifier
     data_kind: Literal["synthetic", "fixed", "live", "mixed"]

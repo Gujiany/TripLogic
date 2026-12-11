@@ -20,8 +20,8 @@ class Settings(BaseSettings):
     )
 
     app_name: str = "TripLogic"
-    candidate_mode: Literal["synthetic", "live"] = "synthetic"
-    hotel_provider: Literal["synthetic", "flyai"] = "synthetic"
+    # 老配置的 synthetic 和 disabled 一样会关闭候选查询。
+    candidate_mode: Literal["disabled", "synthetic", "live"] = "disabled"
     variflight_api_key: SecretStr | None = Field(default=None, validation_alias="VARIFLIGHT_API_KEY")
     amap_maps_api_key: SecretStr | None = Field(default=None, validation_alias="AMAP_MAPS_API_KEY")
     flyai_api_key: SecretStr | None = Field(default=None, validation_alias="FLYAI_API_KEY")
@@ -39,10 +39,6 @@ class Settings(BaseSettings):
     @model_validator(mode="after")
     def validate_integrations(self):
         # 此处只验证配置关系，不创建客户端、不探测网络，也不消费模型额度。
-        if self.hotel_provider == "flyai" and not (
-            self.flyai_api_key and self.flyai_api_key.get_secret_value().strip()
-        ):
-            raise ValueError("启用 FlyAI 须配置 FLYAI_API_KEY")
         if self.candidate_mode == "live" and not (
             self.model_enabled and self.variflight_api_key and self.amap_maps_api_key
         ):

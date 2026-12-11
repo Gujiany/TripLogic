@@ -45,6 +45,7 @@ type TripVersion = {
   snapshot: {
     data_kind: string;
     source: string;
+    queried_at: string;
     transport: { id: string; number: string | null; from: string; from_location?: string; to: string; depart: string;
       arrive: string; class?: string; seat_class?: string; price_cents: number | null; inventory: string }[];
     hotels: { id: string; name: string | null; address: string; checkin: string; checkout: string;
@@ -343,7 +344,9 @@ export default function App() {
         }} />}
       {!reviewing && version && <section className="plans" aria-label="行程方案">
         <p>{version.result.explanation}</p>
-        <p className="muted">来源 {version.snapshot.source}</p>
+        <p className="muted">{version.snapshot.data_kind === "live"
+          ? `交通时刻和票价来自飞常准，驾车接驳耗时由高德估算${version.snapshot.hotels.length ? "，酒店参考价来自飞猪" : ""}。`
+          : `来源 ${version.snapshot.source}`} 查询于 {version.snapshot.queried_at.slice(0, 16).replace("T", " ")}（北京时间）</p>
         {version.result.plans.map((plan, index) => {
           const hotel = version.snapshot.hotels.find((item) => item.id === plan.hotel_id);
           const chosen = version.confirmed && version.selected_plan_id === plan.id;

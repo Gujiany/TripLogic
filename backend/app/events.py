@@ -110,11 +110,11 @@ class EventService:
                 raise ServiceError(409, "version_conflict", "行程版本已更新")
             if not version.confirmed:
                 raise ServiceError(409, "confirmation_required", "请先确认当前方案")
-            if version.snapshot.data_kind != "live" or self.context.live_candidates is None:
+            if version.snapshot.data_kind != "live" or self.context.candidates is None:
                 raise ServiceError(409, "booking_not_available", "当前方案暂无真实预订入口")
             try:
-                return await self.context.live_candidates.booking_options(version, version.selected_plan_id,
-                                                                          datetime.now(BEIJING))
+                return await self.context.candidates.booking_options(version, version.selected_plan_id,
+                                                                     datetime.now(BEIJING))
             except (MCPSetupError, ExceptionGroup, TimeoutError):
                 raise ServiceError(503, "booking_recheck_failed", "供应商复查未完成，请稍后重试") from None
 
@@ -258,10 +258,7 @@ async def create_service(settings):
                 interpreter = Interpreter(client, settings)
             context = WorkflowContext(repo, interpreter)
             if settings.candidate_mode == "live":
-                context.live_candidates = LiveCandidates(settings, client)
-            elif settings.hotel_provider == "flyai":
-                from .providers import open_flyai
-                context.hotel_provider = await resources.enter_async_context(open_flyai(settings))
+                context.candidates = LiveCandidates(settings, client)
             yield EventService(repo, build_graph(create_checkpointer(pool)), context, tracing)
     finally:
         await close_pool(pool)
